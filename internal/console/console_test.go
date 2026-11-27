@@ -245,3 +245,78 @@ func TestLiveStream(t *testing.T) {
 	}
 	waitFor("event: done", "")
 }
+
+func TestTimelinesSayWhenTheirEventsHaveExpired(t *testing.T) {
+	srv, st := setup(t)
+	ctx := context.Background()
+	c := client(t)
+	if resp, err := c.PostForm(srv.URL+"/login", url.Values{"token": {"tok-alice"}}); err != nil {
+		t.Fatal(err)
+	} else {
+		resp.Body.Close()
+	}
+
+	dev, _ := st.GetStack(ctx, "acme", "web", "dev")
+	u := &store.Update{ID: "upd-1", StackID: dev.ID, Kind: "update", Status: "not started", Program: []byte("{}")}
+	if err := st.CreateUpdate(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	version, _, _, err := st.StartUpdate(ctx, dev.ID, u.ID, nil, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := json.RawMessage(`{"sequence":1,"timestamp":100,"resOutputsEvent":{"metadata":{"op":"create",
+		"urn":"urn:pulumi:dev::web::random:index/randomPet:RandomPet::pet2","type":"random:index/randomPet:RandomPet"}}}`)
+	if err := st.SaveEvents(ctx, u.ID, []json.RawMessage{ev}, []int{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetResourceChanges(ctx, u.ID, json.RawMessage(`{"create":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	full, _ := st.GetUpdate(ctx, dev.ID, u.ID)
+	if err := st.CompleteUpdate(ctx, full, "succeeded", 3); err != nil {
+		t.Fatal(err)
+	}
+	page := fmt.Sprintf("%s/acme/web/dev/updates/%d", srv.URL, version)
+	if _, body := get(t, c, page); !strings.Contains(body, "pet2 created") {
+		t.Fatal("timeline missing before expiry")
+	}
+
+	// A year later, with previews kept 30 days and updates 180 days.
+	later := time.Now().Add(365 * 24 * time.Hour)
+	if err := st.Maintain(ctx, later, store.Retention{Previews: 30 * 24 * time.Hour, Updates: 180 * 24 * time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, p := range []string{page, srv.URL + "/acme/web/dev/previews/prev-1"} {
+		code, body := get(t, c, p)
+		if code != 200 {
+			t.Fatalf("%s: %d", p, code)
+		}
+		if strings.Contains(body, "pet2 created") || strings.Contains(body, "would be updated") {
+			t.Errorf("%s: still shows expired events", p)
+		}
+		if !strings.Contains(body, "timeline has expired") {
+			t.Errorf("%s: doesn't say the timeline expired", p)
+		}
+	}
+	if _, body := get(t, c, page); !strings.Contains(body, "1 created") {
+		t.Error("change counts lost with the events")
+	}
+}
+
+func TestRetentionKeepsRecentEvents(t *testing.T) {
+	srv, st := setup(t)
+	ctx := context.Background()
+	c := client(t)
+	if resp, err := c.PostForm(srv.URL+"/login", url.Values{"token": {"tok-alice"}}); err == nil {
+		resp.Body.Close()
+	}
+	// Ten days on: the preview is well within a 30-day retention.
+	if err := st.Maintain(ctx, time.Now().Add(10*24*time.Hour), store.Retention{Previews: 30 * 24 * time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	if _, body := get(t, c, srv.URL+"/acme/web/dev/previews/prev-1"); !strings.Contains(body, "would be updated") {
+		t.Fatal("recent preview events were deleted")
+	}
+}

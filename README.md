@@ -45,6 +45,10 @@ Postgres, and each version's final state is written to the checkpoint store once
 object. On GCP, stewrd authenticates to GCS with Application Default Credentials (Workload Identity
 on GKE); it needs `roles/storage.objectAdmin` on the bucket.
 
+Engine events (the step-by-step timelines) are the fastest-growing data. They're partitioned by
+month, and an hourly job deletes them after the retention period (one server at a time). History,
+change counts and resource counts are kept; the console says when a timeline has expired.
+
 Then, on a client:
 
 ```sh
@@ -64,6 +68,8 @@ Tokens are stored as SHA-256 hashes.
 | `STEWRD_DATABASE_URL` / `-database` | — (required) | Postgres connection URL |
 | `STEWRD_CHECKPOINT_STORE` / `-checkpoints` | `<data>/checkpoints` | where checkpoint contents go: `gs://bucket/prefix/` (production) or `file:///path` (one server only) |
 | `STEWRD_KEEP_VERSIONS` / `-keep-versions` | `0` (all) | keep checkpoints for this many newest versions per stack |
+| `STEWRD_PREVIEW_EVENT_RETENTION` / `-preview-event-retention` | `30d` | how long previews' step-by-step timelines are kept (`0` = forever) |
+| `STEWRD_UPDATE_EVENT_RETENTION` / `-update-event-retention` | `0` (forever) | the same for updates, refreshes, destroys and imports |
 | `STEWRD_DATA_DIR` / `-data` | `./data` | where the generated `master.key` file (and the default local checkpoint store) lives |
 | `STEWRD_MASTER_KEY` | (generated file) | base64 32-byte master key; takes precedence over `master.key` |
 | `STEWRD_USER` / `-user` | `admin` | login for the bootstrap token |

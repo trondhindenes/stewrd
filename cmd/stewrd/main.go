@@ -104,6 +104,10 @@ func serve(args []string) error {
 	orgs := fs.String("orgs", env("STEWRD_ORGS", ""), "comma-separated orgs every user belongs to")
 	defaultOrg := fs.String("default-org", env("STEWRD_DEFAULT_ORG", ""), "default org (defaults to user login)")
 	noConsole := fs.Bool("no-console", os.Getenv("STEWRD_NO_CONSOLE") != "", "disable the web console")
+	previewRetention := fs.String("preview-event-retention", env("STEWRD_PREVIEW_EVENT_RETENTION", "30d"),
+		"how long previews' step-by-step events are kept (e.g. 30d, 72h; 0 = forever)")
+	updateRetention := fs.String("update-event-retention", env("STEWRD_UPDATE_EVENT_RETENTION", "0"),
+		"how long other operations' step-by-step events are kept (0 = forever)")
 	_ = fs.Parse(args)
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -143,6 +147,15 @@ func serve(args []string) error {
 			orgList = append(orgList, o)
 		}
 	}
+	var retention store.Retention
+	if retention.Previews, err = parseDays(*previewRetention); err != nil {
+		return fmt.Errorf("preview event retention: %w", err)
+	}
+	if retention.Updates, err = parseDays(*updateRetention); err != nil {
+		return fmt.Errorf("update event retention: %w", err)
+	}
+	go maintain(st, retention, log)
+
 	srv := server.New(server.Config{Orgs: orgList, DefaultOrg: *defaultOrg}, st, kr, log)
 	var consoleHandler http.Handler
 	if !*noConsole {
@@ -196,4 +209,32 @@ func token(args []string) error {
 	}
 	fmt.Println(tok)
 	return nil
+}
+
+// parseDays parses a Go duration, also accepting whole days ("30d"). "0" means forever.
+func parseDays(v string) (time.Duration, error) {
+	if n, ok := strings.CutSuffix(v, "d"); ok {
+		d, err := strconv.Atoi(n)
+		if err != nil || d < 0 {
+			return 0, fmt.Errorf("invalid duration %q", v)
+		}
+		return time.Duration(d) * 24 * time.Hour, nil
+	}
+	if v == "0" {
+		return 0, nil
+	}
+	return time.ParseDuration(v)
+}
+
+// maintain creates upcoming event partitions and applies event retention, now and every hour.
+// With several servers, Postgres makes sure only one does it at a time.
+func maintain(st *store.Store, r store.Retention, log *slog.Logger) {
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		if err := st.Maintain(ctx, time.Now(), r); err != nil {
+			log.Error("maintenance failed", "err", err)
+		}
+		cancel()
+		time.Sleep(time.Hour)
+	}
 }

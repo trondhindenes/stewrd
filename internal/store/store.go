@@ -80,6 +80,10 @@ func Open(ctx context.Context, dsn string, opts Options) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrating schema: %w", err)
 	}
+	if err := s.ensurePartitions(ctx, time.Now()); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -466,16 +470,18 @@ type Update struct {
 	LeaseExpires    int64
 	ResourceChanges json.RawMessage
 	ResourceCount   int
+	// EventsExpired is set once retention has deleted the operation's engine events.
+	EventsExpired bool
 }
 
 const updateCols = `id, stack_id, kind, status, version, created, start_time, end_time, program, lease_hash,
-	lease_expires, resource_changes, resource_count`
+	lease_expires, resource_changes, resource_count, events_expired`
 
 func scanUpdate(row scanner) (*Update, error) {
 	var u Update
 	var program, changes []byte
 	if err := row.Scan(&u.ID, &u.StackID, &u.Kind, &u.Status, &u.Version, &u.Created, &u.StartTime, &u.EndTime,
-		&program, &u.LeaseHash, &u.LeaseExpires, &changes, &u.ResourceCount); err != nil {
+		&program, &u.LeaseHash, &u.LeaseExpires, &changes, &u.ResourceCount, &u.EventsExpired); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -676,17 +682,18 @@ func (s *Store) SaveEvents(ctx context.Context, updateID string, events []json.R
 		return err
 	}
 	defer tx.Rollback()
-	var pos int64
-	if err := tx.QueryRowContext(ctx, `SELECT event_pos FROM updates WHERE id=$1 FOR UPDATE`, updateID).
-		Scan(&pos); err != nil {
+	var pos, created int64
+	if err := tx.QueryRowContext(ctx, `SELECT event_pos, created FROM updates WHERE id=$1 FOR UPDATE`, updateID).
+		Scan(&pos, &created); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
 		return err
 	}
 	for i, e := range events {
-		res, err := tx.ExecContext(ctx, `INSERT INTO events(update_id, pos, seq, body) VALUES($1,$2,$3,$4)
-			ON CONFLICT (update_id, seq) DO NOTHING`, updateID, pos+1, seqs[i], string(e))
+		res, err := tx.ExecContext(ctx, `INSERT INTO events(update_id, update_created, pos, seq, body)
+			VALUES($1,$2,$3,$4,$5) ON CONFLICT (update_id, seq, update_created) DO NOTHING`,
+			updateID, created, pos+1, seqs[i], string(e))
 		if err != nil {
 			return err
 		}

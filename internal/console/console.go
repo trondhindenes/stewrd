@@ -434,6 +434,7 @@ func (c *Console) renderUpdate(w http.ResponseWriter, r *http.Request, v viewer,
 	data := c.basePage(v, st, "updates")
 	data["Update"] = updateRows([]*store.Update{u})[0]
 	data["IsPreview"] = preview
+	data["EventsExpired"] = u.EventsExpired
 	// While the update runs, the page streams progress instead of showing the stored timeline.
 	if !terminal(u.Status) {
 		data["Live"] = true
