@@ -80,7 +80,7 @@ func setupFixture(t *testing.T, opts Options) *fixture {
 		{ID: store.NewID(), Org: "acme", Project: "web", Name: "dev", DEK: []byte{1}},
 		{ID: store.NewID(), Org: "other", Project: "secret", Name: "prod", DEK: []byte{1}},
 	} {
-		if err := st.CreateStack(ctx, s, nil, ""); err != nil {
+		if err := st.CreateStack(ctx, s, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

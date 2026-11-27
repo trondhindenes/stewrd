@@ -267,3 +267,6 @@ button.secondary { background: var(--surface-2); color: var(--text); border: 1px
 .panel h2 form.inline { font-weight: 400; }
 .flash { background: var(--accent-soft); color: var(--accent); border-radius: 6px; padding: 8px 12px; }
 ul.members { list-style: none; padding: 0; margin: 0 0 12px; display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.tokenform { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.newtoken { border-color: var(--ok); }
+.secretvalue { background: var(--surface-2); padding: 10px 12px; border-radius: 6px; font-size: 14px; user-select: all; word-break: break-all; }

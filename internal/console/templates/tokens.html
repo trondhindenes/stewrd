@@ -1,0 +1,89 @@
+{{define "tokentable"}}
+{{if .Tokens}}
+<table class="grid">
+  <thead><tr><th>Name</th><th>Access</th><th>Scope</th><th>Created</th><th>Expires</th><th>Last used</th><th></th></tr></thead>
+  <tbody>
+  {{range .Tokens}}
+  <tr>
+    <td class="strong">{{.Name}}{{with .CreatedBy}} <span class="muted">by {{.}}</span>{{end}}</td>
+    <td>{{.Level}}{{if eq (print .Kind) "personal"}}{{if eq .Level.String "admin"}} <span class="muted">(your access)</span>{{else}} <span class="muted">at most</span>{{end}}{{end}}</td>
+    <td>{{range $i, $s := .Stacks}}{{if $i}}, {{end}}<code>{{$s}}</code>{{else}}<span class="muted">all stacks</span>{{end}}</td>
+    <td title="{{abstime .Created}}">{{ago .Created}}</td>
+    <td>{{if .Expires}}<span title="{{abstime .Expires}}">{{abstime .Expires}}</span>{{else}}<span class="muted">never</span>{{end}}</td>
+    <td>{{if .LastUsed}}<span title="{{abstime .LastUsed}}">{{ago .LastUsed}}</span>{{with .LastUsedIP}} <span class="muted">from {{.}}</span>{{end}}{{else}}<span class="muted">never</span>{{end}}</td>
+    <td>
+      <form method="post" action="/settings/tokens/{{.ID}}/revoke" class="inline">
+        <input type="hidden" name="kind" value="{{.Kind}}">{{if eq (print .Kind) "team"}}<input type="hidden" name="team" value="{{.Owner}}">{{end}}
+        <button type="submit" class="small secondary">Revoke</button>
+      </form>
+    </td>
+  </tr>
+  {{end}}
+  </tbody>
+</table>
+{{else}}<p class="muted">None yet.</p>{{end}}
+{{end}}
+
+{{define "tokenform"}}
+<form method="post" action="/settings/tokens" class="tokenform">
+  <input type="hidden" name="kind" value="{{.Kind}}">
+  {{if eq .Kind "team"}}<select name="team" aria-label="Team">{{range .Teams}}<option value="{{.Team}}">{{.Team}}</option>{{end}}</select>{{end}}
+  <input name="name" placeholder="name, e.g. {{if eq .Kind "personal"}}laptop{{else}}github-actions{{end}}" aria-label="Token name" required>
+  <select name="level" aria-label="Access">
+    {{if eq .Kind "org"}}<option value="read">read</option><option value="write" selected>write</option><option value="admin">admin</option>
+    {{else}}<option value="">full access</option><option value="write">at most write</option><option value="read">read only</option>{{end}}
+  </select>
+  <input name="stacks" placeholder="limit to: project or project/stack, …" aria-label="Limit to stacks" size="28">
+  <input name="expires_days" type="number" min="0" placeholder="expires in days" aria-label="Expires in days" style="width: 9em">
+  <button type="submit">Create token</button>
+</form>
+{{end}}
+
+{{define "content"}}
+{{template "settingstabs" .}}
+{{with .Error}}<p class="error" role="alert">{{.}}</p>{{end}}
+{{with .NewToken}}
+<section class="panel newtoken" role="status">
+  <h2>Your new token{{with $.NewTokenName}}: {{.}}{{end}}</h2>
+  <p>Copy it now. It won't be shown again; only a hash is stored.</p>
+  <pre class="secretvalue">{{.}}</pre>
+  <p class="muted">Use it with <code>export PULUMI_ACCESS_TOKEN=…</code> and <code>pulumi login</code>.</p>
+</section>
+{{end}}
+
+<section class="panel">
+  <h2>Personal tokens</h2>
+  <p class="muted">These act as you, with your access. Limiting a token's access or scope only ever narrows it.</p>
+  {{template "tokentable" dict "Tokens" .Personal}}
+  <h3>New personal token</h3>
+  {{template "tokenform" dict "Kind" "personal"}}
+</section>
+
+{{if .Viewer.IsAdmin}}
+<section class="panel">
+  <h2>Team tokens</h2>
+  <p class="muted">These act as a team, with that team's access, and keep working when the person who created them leaves.</p>
+  {{range .TeamTokens}}<h3>{{.Team}}</h3>{{template "tokentable" dict "Tokens" .Tokens}}{{else}}<p class="muted">Create a team first.</p>{{end}}
+  {{if .TeamTokens}}<h3>New team token</h3>{{template "tokenform" dict "Kind" "team" "Teams" .TeamTokens}}{{end}}
+</section>
+
+<section class="panel">
+  <h2>Org tokens</h2>
+  <p class="muted">For automation such as CI. An org token has its own access level on every stack (or the stacks you limit it to), and is recorded as the org rather than a person.</p>
+  {{template "tokentable" dict "Tokens" .OrgTokens}}
+  <h3>New org token</h3>
+  {{template "tokenform" dict "Kind" "org"}}
+</section>
+
+<section class="panel">
+  <h2>Maximum token lifetime</h2>
+  <form method="post" action="/settings/token-lifetime" class="inline">
+    <label for="days">New tokens may live at most</label>
+    <input id="days" name="days" type="number" min="0" value="{{.MaxLifetimeDays}}" style="width: 6em"> days
+    <span class="muted">(0 = no limit; tokens created without an expiry get the maximum)</span>
+    <button type="submit">Save</button>
+  </form>
+</section>
+{{end}}
+<p class="muted">stewrd tokens match <code>{{.Pattern}}</code>, so secret scanners can spot leaked ones.</p>
+{{end}}

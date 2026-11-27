@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	"stewrd/internal/access"
 	"stewrd/internal/keys"
 	"stewrd/internal/store"
+	"stewrd/internal/tokens"
 )
 
 type Config struct {
@@ -160,6 +162,8 @@ func (s *Server) apiHandler() http.Handler {
 	mux.HandleFunc("POST "+updatePath+"/renew_lease", s.lease(s.renewLease))
 	mux.HandleFunc("POST "+updatePath+"/complete", s.lease(s.completeUpdate))
 
+	s.tokenRoutes(mux)
+
 	mux.HandleFunc("/", s.unknown)
 
 	return s.decompress(mux)
@@ -208,12 +212,27 @@ func (s *Server) decompress(next http.Handler) http.Handler {
 
 // ---- auth ----
 
+// principal is who a request acts as: a user (personal token), a team (team token) or the org
+// (org token).
 type principal struct {
-	user      *store.User
-	tokenName string
+	token   *store.Token
+	user    *store.User // personal tokens only
+	subject access.Subject
 }
 
-func (p principal) login() string { return p.user.Login }
+// login is the identity reported to the CLI.
+func (p principal) login() string {
+	switch p.token.Kind {
+	case tokens.Team:
+		return "team:" + p.token.Owner
+	case tokens.Org:
+		return "org:" + p.token.Owner
+	}
+	return p.user.Login
+}
+
+// personal reports whether the request uses a user's own (personal) token.
+func (p principal) personal() bool { return p.token.Kind == tokens.Personal }
 
 type ctxKey int
 
@@ -224,21 +243,48 @@ const (
 	levelKey
 )
 
-// authenticate resolves an access token to an enabled user.
+// authenticate resolves an access token: an unexpired token whose user is enabled (personal),
+// whose team still exists (team), or that belongs to this installation's org (org).
 func (s *Server) authenticate(r *http.Request) (principal, bool) {
-	scheme, tok, ok := strings.Cut(r.Header.Get("Authorization"), " ")
-	if !ok || scheme != "token" || tok == "" {
+	scheme, value, ok := strings.Cut(r.Header.Get("Authorization"), " ")
+	if !ok || scheme != "token" || value == "" {
 		return principal{}, false
 	}
-	login, name, err := s.store.LookupToken(r.Context(), tok)
+	t, err := s.store.LookupAccessToken(r.Context(), value, clientIP(r))
 	if err != nil {
 		return principal{}, false
 	}
-	u, err := s.store.GetUser(r.Context(), login)
-	if err != nil || u.Disabled {
+	p := principal{token: t}
+	switch t.Kind {
+	case tokens.Personal:
+		u, err := s.store.GetUser(r.Context(), t.Owner)
+		if err != nil || u.Disabled {
+			return principal{}, false
+		}
+		p.user, p.subject = u, u.Subject()
+	case tokens.Team:
+		if ok, err := s.store.TeamExists(r.Context(), t.Owner); err != nil || !ok {
+			return principal{}, false
+		}
+		p.subject = access.Subject{Login: "team:" + t.Owner, Role: access.RoleMember, Teams: []string{t.Owner}}
+	case tokens.Org:
+		if t.Owner != s.cfg.Org {
+			return principal{}, false
+		}
+		p.subject = access.Subject{Login: "org:" + t.Owner}
+	default:
 		return principal{}, false
 	}
-	return principal{user: u, tokenName: name}, true
+	return p, true
+}
+
+// clientIP is the request's remote address (without port).
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }
 
 // user requires a valid access token for an enabled user, and that any org in the path is the
@@ -294,7 +340,7 @@ func (s *Server) stack(action access.Action, h http.HandlerFunc) http.HandlerFun
 	})
 }
 
-// levelOn is the requesting user's access level on st.
+// levelOn is the request's access level on st.
 func (s *Server) levelOn(r *http.Request, st *store.Stack) (access.Level, error) {
 	def, err := s.store.DefaultAccessLevel(r.Context())
 	if err != nil {
@@ -304,7 +350,34 @@ func (s *Server) levelOn(r *http.Request, st *store.Stack) (access.Level, error)
 	if err != nil {
 		return access.None, err
 	}
-	return access.Effective(principalFrom(r).user.Subject(), def, grants), nil
+	return principalFrom(r).levelOn(def, grants, st.Project, st.Name), nil
+}
+
+// levelOn combines who the principal is with its token's limits: org tokens have their own
+// level; other tokens get their subject's level, capped by the token's level; and a token scoped
+// to particular projects or stacks has no access outside them.
+func (p principal) levelOn(def access.Level, grants []access.Grant, project, stack string) access.Level {
+	if !inScope(p.token.Stacks, project, stack) {
+		return access.None
+	}
+	if p.token.Kind == tokens.Org {
+		return p.token.Level
+	}
+	return min(access.Effective(p.subject, def, grants), p.token.Level)
+}
+
+// inScope reports whether project/stack is covered by a token scope ("project" or
+// "project/stack" entries); an empty scope covers everything.
+func inScope(scope []string, project, stack string) bool {
+	if len(scope) == 0 {
+		return true
+	}
+	for _, s := range scope {
+		if s == project || s == project+"/"+stack {
+			return true
+		}
+	}
+	return false
 }
 
 func forbidden(w http.ResponseWriter, a access.Action) {

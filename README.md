@@ -135,6 +135,31 @@ An installation has **one org** (`STEWRD_ORG`); there are no personal orgs (ADR 
 - **Without access:** a user with no access to a stack gets 404, as if it didn't exist; too little
   access gets 403.
 
+### Access tokens
+
+The CLI authenticates with an access token (`PULUMI_ACCESS_TOKEN`, or pasted into `pulumi login`).
+There are three kinds, as in Pulumi Cloud:
+
+- **Personal tokens** act as you, with your access. Anyone can create them for themselves.
+- **Team tokens** act as a team, with the team's access, and keep working when their creator
+  leaves. Org admins create them.
+- **Org tokens** are for automation such as CI. They have their own access level on every stack,
+  and are recorded as the org rather than a person. Org admins create them.
+
+A token can be limited to **read** or **write** access (it never exceeds what its user or team may
+do), and to particular projects (`web`) or stacks (`web/dev`). It can have an expiry, and admins
+can set a **maximum lifetime** that new tokens may not exceed. Tokens are shown once when created and
+stored only as a hash. The console shows when and from where each was last used. Revoking one takes
+effect on every server immediately, and a disabled user's tokens stop working at once.
+
+Tokens look like `stewrd_p_…`, `stewrd_t_…` or `stewrd_o_…` with a checksum. Add the pattern
+`stewrd_[pto]_[0-9A-Za-z]{36}` to your secret scanner (GitHub or GitLab custom patterns) to catch
+leaked ones.
+
+Manage tokens in the console under **Settings → Tokens**, or through the API: `/api/user/tokens`,
+`/api/orgs/<org>/teams/<team>/tokens` and `/api/orgs/<org>/tokens` (GET to list, POST
+`{"name","level","stacks","expires"}` to create, DELETE `…/<id>` to revoke).
+
 Admins manage members, teams and the default level in the console under **Settings**, and access
 to a stack on its **Access** tab, which the stack's own admins can use too. From the command line,
 `stewrd users set -login alice -role admin` creates or promotes a user, e.g. if no admin can sign
@@ -207,7 +232,7 @@ It was last run green against pulumi CLI v3.274.1.
 
 ## Not implemented (prototype limits)
 
-- Single sign-on (tokens only, for now), per-token scopes, and an audit log.
+- Single sign-on (tokens only, for now) and an audit log.
 - `pulumi logs`, Deployments, ESC environments, policy packs, service-backed stack
   config (`PUT …/config`), webhooks, and the registry.
 - Journaling and delta checkpoints are not supported. Batch encrypt isn't advertised either, but

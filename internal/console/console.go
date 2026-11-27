@@ -12,6 +12,7 @@ import (
 	"html/template"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -24,6 +25,7 @@ import (
 
 	"stewrd/internal/access"
 	"stewrd/internal/store"
+	"stewrd/internal/tokens"
 )
 
 //go:embed templates/*.html
@@ -68,7 +70,7 @@ func New(st *store.Store, org string, log *slog.Logger, opts ...Options) (*Conso
 		c.opts.LiveFallbackPoll = 5 * time.Second
 	}
 	for _, page := range []string{"login", "stacks", "overview", "resources", "updates", "update",
-		"members", "teams", "access"} {
+		"members", "teams", "access", "tokens"} {
 		t, err := template.New("layout.html").Funcs(funcs).ParseFS(templateFS,
 			"templates/layout.html", "templates/partials.html", "templates/"+page+".html")
 		if err != nil {
@@ -109,6 +111,10 @@ func (c *Console) Handler() http.Handler {
 	mux.HandleFunc("POST /settings/members", c.auth(c.admin(c.addMember)))
 	mux.HandleFunc("POST /settings/members/{login}", c.auth(c.admin(c.updateMember)))
 	mux.HandleFunc("POST /settings/default-access", c.auth(c.admin(c.setDefaultAccess)))
+	mux.HandleFunc("GET /settings/tokens", c.auth(c.tokensPage))
+	mux.HandleFunc("POST /settings/tokens", c.auth(c.createToken))
+	mux.HandleFunc("POST /settings/tokens/{id}/revoke", c.auth(c.revokeToken))
+	mux.HandleFunc("POST /settings/token-lifetime", c.auth(c.admin(c.setTokenLifetime)))
 	mux.HandleFunc("GET /settings/teams", c.auth(c.admin(c.teamsPage)))
 	mux.HandleFunc("POST /settings/teams", c.auth(c.admin(c.createTeam)))
 	mux.HandleFunc("POST /settings/teams/{team}/members", c.auth(c.admin(c.addTeamMember)))
@@ -210,8 +216,18 @@ func (c *Console) loginPage(w http.ResponseWriter, r *http.Request) {
 func (c *Console) login(w http.ResponseWriter, r *http.Request) {
 	next := safeNext(r.FormValue("next"))
 	tok := strings.TrimSpace(r.FormValue("token"))
-	login, _, err := c.store.LookupToken(r.Context(), tok)
+	// Only personal tokens can sign in to the console; team and org tokens are for automation.
+	var login string
+	ip := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		ip = h
+	}
+	t, err := c.store.LookupAccessToken(r.Context(), tok, ip)
+	if err == nil && t.Kind != tokens.Personal {
+		err = store.ErrNotFound
+	}
 	if err == nil {
+		login = t.Owner
 		if u, uerr := c.store.GetUser(r.Context(), login); uerr != nil || u.Disabled {
 			err = store.ErrNotFound
 		}

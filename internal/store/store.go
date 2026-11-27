@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"stewrd/internal/access"
 	"stewrd/internal/blob"
 )
 
@@ -198,46 +199,6 @@ func isForeignKeyViolation(err error) bool {
 	return errors.As(err, &pe) && pe.Code == "23503"
 }
 
-// ---- tokens ----
-
-// CreateToken stores a new access token for user and returns its plaintext (shown once).
-func (s *Store) CreateToken(ctx context.Context, user, name string) (string, error) {
-	tok := randomToken("stewrd_")
-	return tok, s.AddToken(ctx, user, name, tok)
-}
-
-// AddToken stores a caller-supplied token (used to seed a known token for tests/bootstrap). The
-// user is created as a member if they don't exist yet.
-func (s *Store) AddToken(ctx context.Context, user, name, tok string) error {
-	if err := s.EnsureUser(ctx, user); err != nil {
-		return err
-	}
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO tokens(hash, user_login, name, created) VALUES($1,$2,$3,$4)
-		 ON CONFLICT(hash) DO UPDATE SET user_login=excluded.user_login, name=excluded.name`,
-		HashToken(tok), user, name, time.Now().Unix())
-	return err
-}
-
-func (s *Store) CountTokens(ctx context.Context) (int, error) {
-	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tokens`).Scan(&n)
-	return n, err
-}
-
-// LookupToken returns the user login and token name for a plaintext token.
-func (s *Store) LookupToken(ctx context.Context, tok string) (user, name string, err error) {
-	h := HashToken(tok)
-	err = s.db.QueryRowContext(ctx, `SELECT user_login, name FROM tokens WHERE hash=$1`, h).Scan(&user, &name)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", ErrNotFound
-	}
-	if err == nil {
-		_, _ = s.db.ExecContext(ctx, `UPDATE tokens SET last_used=$1 WHERE hash=$2`, time.Now().Unix(), h)
-	}
-	return user, name, err
-}
-
 // ---- stacks ----
 
 type Stack struct {
@@ -292,8 +253,8 @@ func (s *Store) ProjectExists(ctx context.Context, org, project string) (bool, e
 }
 
 // CreateStack inserts a stack. If initialState is non-nil it becomes checkpoint version 1. If
-// creator is set, that user gets Admin on the stack.
-func (s *Store) CreateStack(ctx context.Context, st *Stack, initialState []byte, creator string) error {
+// creator is set, that user or team gets Admin on the stack.
+func (s *Store) CreateStack(ctx context.Context, st *Stack, initialState []byte, creator *access.Grant) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -314,9 +275,9 @@ func (s *Store) CreateStack(ctx context.Context, st *Stack, initialState []byte,
 			return err
 		}
 	}
-	if creator != "" {
+	if creator != nil {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO stack_access(stack_id, kind, name, level)
-			VALUES($1, 'user', $2, 'admin')`, st.ID, creator); err != nil {
+			VALUES($1, $2, $3, 'admin')`, st.ID, string(creator.Kind), creator.Name); err != nil {
 			return err
 		}
 	}

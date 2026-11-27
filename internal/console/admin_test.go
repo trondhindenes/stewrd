@@ -2,12 +2,15 @@ package console
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 
 	"stewrd/internal/access"
+	"stewrd/internal/tokens"
 )
 
 // signIn returns a client with a console session for token.
@@ -155,5 +158,69 @@ func TestDisabledUsersAreSignedOut(t *testing.T) {
 	}
 	if code := post(t, client(t), f.srv.URL+"/login", url.Values{"token": {"tok-alice"}}); code != http.StatusUnauthorized {
 		t.Fatalf("disabled user signing in: %d, want 401", code)
+	}
+}
+
+var tokenRe = regexp.MustCompile(tokens.Pattern)
+
+func TestMembersCreateAndRevokeTheirOwnTokens(t *testing.T) {
+	f := setupFixture(t, Options{})
+	alice := signIn(t, f, "tok-alice")
+	resp, err := alice.PostForm(f.srv.URL+"/settings/tokens", url.Values{"kind": {"personal"}, "name": {"laptop"}, "level": {"read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	value := tokenRe.FindString(string(body))
+	if resp.StatusCode != 200 || value == "" {
+		t.Fatalf("create token: %d, token shown: %q", resp.StatusCode, value)
+	}
+	// Shown once: not on the next page load.
+	if _, page := get(t, alice, f.srv.URL+"/settings/tokens"); strings.Contains(page, value) || !strings.Contains(page, "laptop") {
+		t.Fatal("token list should name the token but never show its value again")
+	}
+	signIn(t, f, value) // the new token works
+
+	toks, _ := f.st.ListTokens(context.Background(), tokens.Personal, "alice")
+	var id string
+	for _, tk := range toks {
+		if tk.Name == "laptop" {
+			id = tk.ID
+		}
+	}
+	if code := post(t, alice, f.srv.URL+"/settings/tokens/"+id+"/revoke", url.Values{"kind": {"personal"}}); code != http.StatusSeeOther {
+		t.Fatalf("revoke: %d", code)
+	}
+	if code := post(t, client(t), f.srv.URL+"/login", url.Values{"token": {value}}); code != http.StatusUnauthorized {
+		t.Fatalf("revoked token signs in: %d", code)
+	}
+}
+
+func TestOnlyAdminsManageOrgAndTeamTokens(t *testing.T) {
+	f := setupFixture(t, Options{})
+	alice := signIn(t, f, "tok-alice")
+	if _, page := get(t, alice, f.srv.URL+"/settings/tokens"); strings.Contains(page, "Org tokens") {
+		t.Error("members see the org tokens section")
+	}
+	if code := post(t, alice, f.srv.URL+"/settings/tokens", url.Values{"kind": {"org"}, "name": {"ci"}, "level": {"write"}}); code != http.StatusForbidden {
+		t.Errorf("member creates org token: %d, want 403", code)
+	}
+
+	admin := signIn(t, f, f.addUser(t, "root", access.RoleAdmin))
+	resp, err := admin.PostForm(f.srv.URL+"/settings/tokens", url.Values{"kind": {"org"}, "name": {"ci"}, "level": {"write"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !tokenRe.MatchString(string(body)) || !strings.Contains(string(body), "stewrd_o_") {
+		t.Fatalf("admin creates org token: %d", resp.StatusCode)
+	}
+	if code := post(t, admin, f.srv.URL+"/settings/token-lifetime", url.Values{"days": {"90"}}); code != http.StatusSeeOther {
+		t.Fatalf("set max lifetime: %d", code)
+	}
+	if d, _ := f.st.TokenMaxLifetime(context.Background()); d.Hours() != 90*24 {
+		t.Fatalf("max lifetime %v, want 90 days", d)
 	}
 }

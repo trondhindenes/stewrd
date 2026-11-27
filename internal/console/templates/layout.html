@@ -13,7 +13,7 @@
   {{with .Viewer}}
   <nav class="orgs" aria-label="Organizations">
     <a href="/{{.Org}}" {{if and $.Org (not $.Tab)}}aria-current="page"{{end}}>{{.Org}}</a>
-    {{if .IsAdmin}}<a href="/settings/members" {{if or (eq $.Tab "members") (eq $.Tab "teams")}}aria-current="page"{{end}}>Settings</a>{{end}}
+    <a href="{{if .IsAdmin}}/settings/members{{else}}/settings/tokens{{end}}" {{if or (eq $.Tab "members") (eq $.Tab "teams") (eq $.Tab "tokens")}}aria-current="page"{{end}}>Settings</a>
   </nav>
   <div class="me">
     <span class="avatar" aria-hidden="true">{{slice .Login 0 1}}</span>

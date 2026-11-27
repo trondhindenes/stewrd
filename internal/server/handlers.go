@@ -19,6 +19,7 @@ import (
 	"stewrd/internal/access"
 	"stewrd/internal/keys"
 	"stewrd/internal/store"
+	accesstokens "stewrd/internal/tokens"
 )
 
 // ---- identity ----
@@ -57,16 +58,19 @@ type serviceUser struct {
 
 func (s *Server) getUser(w http.ResponseWriter, r *http.Request) {
 	p := principalFrom(r)
-	name := p.user.Name
-	if name == "" {
-		name = p.login()
+	name, email := p.login(), ""
+	if p.user != nil {
+		email = p.user.Email
+		if p.user.Name != "" {
+			name = p.user.Name
+		}
 	}
 	// There are no personal orgs (ADR 0001): every user belongs to the installation's one org.
 	writeJSON(w, http.StatusOK, serviceUser{
-		ID: p.login(), GitHubLogin: p.login(), Name: name, Email: p.user.Email,
+		ID: p.login(), GitHubLogin: p.login(), Name: name, Email: email,
 		Organizations: []serviceUserInfo{{Name: s.cfg.Org, GitHubLogin: s.cfg.Org}},
 		Identities:    []string{},
-		TokenInfo:     &serviceTokenInfo{Name: p.tokenName},
+		TokenInfo:     &serviceTokenInfo{Name: p.token.Name},
 	})
 }
 
@@ -111,10 +115,10 @@ func (s *Server) readable(r *http.Request, items []store.StackListItem) ([]store
 	if err != nil {
 		return nil, err
 	}
-	sub := principalFrom(r).user.Subject()
+	p := principalFrom(r)
 	var out []store.StackListItem
 	for _, it := range items {
-		if access.Allows(access.Effective(sub, def, grants[it.ID]), access.ViewStack) {
+		if access.Allows(p.levelOn(def, grants[it.ID], it.Project, it.Name), access.ViewStack) {
 			out = append(out, it)
 		}
 	}
@@ -167,8 +171,21 @@ func (s *Server) createStack(w http.ResponseWriter, r *http.Request) {
 		}
 		st.Version = 1
 	}
-	// The creator gets Admin on the stack (ADR 0001).
-	if err := s.store.CreateStack(r.Context(), st, initial, principalFrom(r).login()); err != nil {
+	// Creating a stack needs a token that may write to it. The creator (the user, or the team for
+	// a team token) gets Admin on the new stack (ADR 0001).
+	p := principalFrom(r)
+	if !inScope(p.token.Stacks, st.Project, st.Name) || p.token.Level < access.Write {
+		writeError(w, http.StatusForbidden, "Forbidden: this token can't create stacks here")
+		return
+	}
+	var creator *access.Grant
+	switch p.token.Kind {
+	case accesstokens.Personal:
+		creator = &access.Grant{Kind: access.UserGrant, Name: p.user.Login}
+	case accesstokens.Team:
+		creator = &access.Grant{Kind: access.TeamGrant, Name: p.token.Owner}
+	}
+	if err := s.store.CreateStack(r.Context(), st, initial, creator); err != nil {
 		if errors.Is(err, store.ErrConflict) {
 			writeError(w, http.StatusConflict, fmt.Sprintf("Conflict: Stack '%s' already exists", req.StackName))
 			return
