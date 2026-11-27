@@ -1,0 +1,56 @@
+{{define "content"}}
+{{template "settingstabs" .}}
+<section class="panel">
+  <h2>Default access</h2>
+  <form method="post" action="/settings/default-access" class="inline">
+    <label for="defacc">Every member has</label>
+    <select id="defacc" name="level">
+      {{range $l := list "none" "read" "write"}}<option value="{{$l}}" {{if eq $l $.DefaultAccess}}selected{{end}}>{{$l}}</option>{{end}}
+    </select>
+    <span class="muted">access to stacks they haven't been given anything more specific for.</span>
+    <button type="submit">Save</button>
+  </form>
+</section>
+
+<section class="panel">
+  <h2>Members</h2>
+  <table class="grid">
+    <thead><tr><th>Login</th><th>Teams</th><th>Role</th><th>Status</th></tr></thead>
+    <tbody>
+    {{range .Users}}
+    <tr>
+      <td class="strong">{{.Login}}{{with .Name}} <span class="muted">{{.}}</span>{{end}}</td>
+      <td>{{range $i, $t := .Teams}}{{if $i}}, {{end}}{{$t}}{{else}}<span class="muted">—</span>{{end}}</td>
+      <td>
+        <form method="post" action="/settings/members/{{.Login}}" class="inline">
+          <select name="role" aria-label="Role for {{.Login}}">
+            <option value="member" {{if eq (print .Role) "member"}}selected{{end}}>member</option>
+            <option value="admin" {{if eq (print .Role) "admin"}}selected{{end}}>admin</option>
+          </select>
+          <button type="submit" class="small">Save</button>
+        </form>
+      </td>
+      <td>
+        <form method="post" action="/settings/members/{{.Login}}" class="inline">
+          {{if .Disabled}}<span class="badge bad">disabled</span>
+          <input type="hidden" name="disabled" value="false"><button type="submit" class="small secondary">Enable</button>
+          {{else}}<span class="badge ok">active</span>
+          <input type="hidden" name="disabled" value="true"><button type="submit" class="small secondary">Disable</button>{{end}}
+        </form>
+        <form method="post" action="/settings/members/{{.Login}}" class="inline">
+          <input type="hidden" name="sessions" value="end"><button type="submit" class="small secondary" title="Sign out of the console everywhere">End sessions</button>
+        </form>
+      </td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+  <h3>Add a member</h3>
+  <form method="post" action="/settings/members" class="inline">
+    <input name="login" placeholder="login" aria-label="Login" required>
+    <select name="role" aria-label="Role"><option value="member">member</option><option value="admin">admin</option></select>
+    <button type="submit">Add</button>
+  </form>
+  <p class="muted">Create an access token for a member with <code>stewrd token create -user &lt;login&gt;</code>.</p>
+</section>
+{{end}}

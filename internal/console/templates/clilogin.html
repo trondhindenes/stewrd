@@ -1,0 +1,19 @@
+{{define "content"}}
+<section class="login">
+  {{if .Welcome}}
+  <h1>You're logged in</h1>
+  <p>The pulumi CLI is now logged in as <b>{{.Viewer.Login}}</b>. You can close this tab and return to your terminal.</p>
+  {{else}}
+  <h1>Log in the pulumi CLI?</h1>
+  <p>The <code>pulumi</code> command on your computer wants to act as <b>{{.Viewer.Login}}</b>, with your access.
+    A personal token named “{{.CLI.Description}}” will be created; you can revoke it under Settings → Tokens.</p>
+  <p class="muted">Only continue if you just ran <code>pulumi login</code> yourself.</p>
+  <form method="post" action="/cli-login">
+    <input type="hidden" name="cliSessionPort" value="{{.CLI.Port}}">
+    <input type="hidden" name="cliSessionNonce" value="{{.CLI.Nonce}}">
+    <input type="hidden" name="cliSessionDescription" value="{{.CLI.Description}}">
+    <button type="submit">Authorize</button>
+  </form>
+  {{end}}
+</section>
+{{end}}

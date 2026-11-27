@@ -12,7 +12,8 @@
   <a class="brand" href="/"><img src="/static/favicon.svg" alt="" width="22" height="22"><span>stewrd</span></a>
   {{with .Viewer}}
   <nav class="orgs" aria-label="Organizations">
-    {{range .Orgs}}<a href="/{{.}}" {{if eq . $.Org}}aria-current="page"{{end}}>{{.}}</a>{{end}}
+    <a href="/{{.Org}}" {{if and $.Org (not $.Tab)}}aria-current="page"{{end}}>{{.Org}}</a>
+    <a href="{{if .IsAdmin}}/settings/members{{else}}/settings/tokens{{end}}" {{if or (eq $.Tab "members") (eq $.Tab "teams") (eq $.Tab "tokens") (eq $.Tab "audit")}}aria-current="page"{{end}}>Settings</a>
   </nav>
   <div class="me">
     <span class="avatar" aria-hidden="true">{{slice .Login 0 1}}</span>
@@ -22,6 +23,7 @@
   {{end}}
 </header>
 <main>
+{{with .Warning}}<div class="banner" role="alert">{{.}}</div>{{end}}
 {{template "content" .}}
 </main>
 </body>

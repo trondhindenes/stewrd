@@ -36,6 +36,7 @@
   <ol class="log">
     {{range .Log}}<li class="{{.Class}}"><span class="t">{{.Time}}</span><span class="sym">{{.Sym}}</span><span class="txt">{{.Text}}</span></li>{{end}}
   </ol>
+  {{else if .EventsExpired}}<p class="muted">This timeline has expired: its step-by-step events were deleted after the retention period. The change counts above are kept.</p>
   {{else}}<p class="muted">No engine events were recorded for this update (imports don't produce any).</p>{{end}}
 </section>
 {{end}}

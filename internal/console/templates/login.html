@@ -1,14 +1,19 @@
 {{define "content"}}
 <section class="login">
   <h1>Sign in</h1>
-  <p class="muted">Use an access token, the same one you use with <code>pulumi login</code>.</p>
   {{with .Error}}<p class="error" role="alert">{{.}}</p>{{end}}
+  {{if .SSO}}
+  <a class="button" href="/auth/login?next={{.Next}}">Sign in with single sign-on</a>
+  {{end}}
+  {{if .TokenLogin}}
+  {{if .SSO}}<p class="muted divider">or use an access token</p>{{else}}<p class="muted">Use an access token, the same one you use with <code>pulumi login</code>.</p>{{end}}
   <form method="post" action="/login">
     <input type="hidden" name="next" value="{{.Next}}">
     <label for="token">Access token</label>
-    <input id="token" name="token" type="password" autocomplete="current-password" required autofocus>
+    <input id="token" name="token" type="password" autocomplete="current-password" required {{if not .SSO}}autofocus{{end}}>
     <button type="submit">Sign in</button>
   </form>
-  <p class="hint">No token? Run <code>stewrd token create -user &lt;login&gt;</code> on the server.</p>
+  {{if not .SSO}}<p class="hint">No token? Run <code>stewrd token create -user &lt;login&gt;</code> on the server.</p>{{end}}
+  {{end}}
 </section>
 {{end}}

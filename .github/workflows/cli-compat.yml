@@ -1,0 +1,55 @@
+# CLI compatibility (TH-481). Weekly: runs the e2e test against the newest pulumi CLI release, so
+# a release that calls a new route shows up before users hit it. On failure it opens (or comments
+# on) an issue. Run it by hand with "all supported" to test the whole 3-month window.
+name: cli-compat
+
+on:
+  schedule:
+    - cron: "17 5 * * 1" # Mondays 05:17 UTC
+  workflow_dispatch:
+    inputs:
+      all:
+        description: "Test every supported version, not only the latest"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Start Postgres and the GCS stand-in
+        run: docker compose up -d --wait postgres gcs
+      - name: Cache pulumi CLIs and plugins
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/stewrd/pulumi-cli
+            /home/runner/.pulumi-e2e
+          key: pulumi-cli-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: pulumi-cli-${{ runner.os }}-
+      - name: e2e across pulumi CLI versions
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          LATEST_ONLY: ${{ inputs.all && '0' || '1' }}
+          PULUMI_E2E_HOME: /home/runner/.pulumi-e2e
+        shell: bash # pipefail, so tee doesn't hide a failure
+        run: scripts/cli-matrix.sh 2>&1 | tee matrix.log
+      - name: Report a failure as an issue
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="CLI compatibility check failed"
+          body="The weekly run against the newest pulumi CLI failed: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+          $(grep -E 'pulumi CLI|FAIL|^  [A-Z]+ /' matrix.log | head -40)"
+          n=$(gh issue list --state open --search "in:title \"$title\"" --json number -q '.[0].number')
+          if [ -n "$n" ]; then gh issue comment "$n" --body "$body"; else gh issue create --title "$title" --body "$body"; fi

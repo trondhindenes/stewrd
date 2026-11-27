@@ -9,8 +9,25 @@
   <a href="{{.Stack.Path}}" {{if eq .Tab "overview"}}aria-current="page"{{end}}>Overview</a>
   <a href="{{.Stack.Path}}/resources" {{if eq .Tab "resources"}}aria-current="page"{{end}}>Resources</a>
   <a href="{{.Stack.Path}}/updates" {{if eq .Tab "updates"}}aria-current="page"{{end}}>Updates</a>
+  <a href="{{.Stack.Path}}/access" {{if eq .Tab "access"}}aria-current="page"{{end}}>Access</a>
 </nav>
 {{end}}
+
+{{define "settingstabs"}}
+<div class="pagehead"><div><h1>Settings</h1><p class="muted">Organization <b>{{.Viewer.Org}}</b></p></div></div>
+<nav class="tabs" aria-label="Settings">
+  {{if .Viewer.IsAdmin}}<a href="/settings/members" {{if eq .Tab "members"}}aria-current="page"{{end}}>Members</a>
+  <a href="/settings/teams" {{if eq .Tab "teams"}}aria-current="page"{{end}}>Teams</a>
+  <a href="/settings/audit" {{if eq .Tab "audit"}}aria-current="page"{{end}}>Audit log</a>{{end}}
+  <a href="/settings/tokens" {{if eq .Tab "tokens"}}aria-current="page"{{end}}>Tokens</a>
+</nav>
+{{with .Flash}}<p class="flash" role="status">{{.}}</p>{{end}}
+{{end}}
+
+{{define "levelselect"}}<select name="level" aria-label="Access level">
+  {{range $l := list "read" "write" "admin"}}<option value="{{$l}}" {{if eq $l $.Sel}}selected{{end}}>{{$l}}</option>{{end}}
+  {{if $.WithNone}}<option value="none">remove access</option>{{end}}
+</select>{{end}}
 
 {{define "status"}}<span class="badge {{result .}}">{{if eq . "running"}}<span class="dot"></span>{{end}}{{.}}</span>{{end}}
 

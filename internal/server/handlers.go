@@ -1,11 +1,15 @@
 package server
 
 import (
+	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"stewrd/internal/obs"
 	"strconv"
 	"strings"
 	"time"
@@ -13,16 +17,18 @@ import (
 	"github.com/pulumi/pulumi/sdk/v3/go/common/apitype"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/tokens"
 
+	"stewrd/internal/access"
 	"stewrd/internal/keys"
 	"stewrd/internal/store"
+	accesstokens "stewrd/internal/tokens"
 )
 
 // ---- identity ----
 
-// We advertise no optional capabilities, so the CLI uses its simplest code paths: full
-// checkpoints, no journaling, no delta checkpoints, no batch encryption, no begin-update.
+// capabilities advertises delta checkpoints and batch encryption (see delta.go). Everything else
+// (journaling, begin-update, ...) is left out, so the CLI uses its plain code paths for those.
 func (s *Server) capabilities(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, apitype.CapabilitiesResponse{Capabilities: []apitype.APICapabilityConfig{}})
+	writeJSON(w, http.StatusOK, apitype.CapabilitiesResponse{Capabilities: s.capabilityList()})
 }
 
 func (s *Server) cliVersion(w http.ResponseWriter, _ *http.Request) {
@@ -53,23 +59,24 @@ type serviceUser struct {
 
 func (s *Server) getUser(w http.ResponseWriter, r *http.Request) {
 	p := principalFrom(r)
-	u := serviceUser{
-		ID: p.login, GitHubLogin: p.login, Name: p.login,
-		Organizations: []serviceUserInfo{}, Identities: []string{},
-		TokenInfo: &serviceTokenInfo{Name: p.tokenName},
+	name, email := p.login(), ""
+	if p.user != nil {
+		email = p.user.Email
+		if p.user.Name != "" {
+			name = p.user.Name
+		}
 	}
-	for _, o := range p.orgs {
-		u.Organizations = append(u.Organizations, serviceUserInfo{Name: o, GitHubLogin: o})
-	}
-	writeJSON(w, http.StatusOK, u)
+	// There are no personal orgs (ADR 0001): every user belongs to the installation's one org.
+	writeJSON(w, http.StatusOK, serviceUser{
+		ID: p.login(), GitHubLogin: p.login(), Name: name, Email: email,
+		Organizations: []serviceUserInfo{{Name: s.cfg.Org, GitHubLogin: s.cfg.Org}},
+		Identities:    []string{},
+		TokenInfo:     &serviceTokenInfo{Name: p.token.Name},
+	})
 }
 
-func (s *Server) getDefaultOrg(w http.ResponseWriter, r *http.Request) {
-	org := s.cfg.DefaultOrg
-	if org == "" {
-		org = principalFrom(r).login
-	}
-	writeJSON(w, http.StatusOK, apitype.GetDefaultOrganizationResponse{GitHubLogin: org})
+func (s *Server) getDefaultOrg(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, apitype.GetDefaultOrganizationResponse{GitHubLogin: s.cfg.Org})
 }
 
 // ---- stacks ----
@@ -77,15 +84,20 @@ func (s *Server) getDefaultOrg(w http.ResponseWriter, r *http.Request) {
 func (s *Server) listStacks(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	items, err := s.store.ListStacks(r.Context(), store.StackListFilter{
-		Orgs: principalFrom(r).orgs, Org: q.Get("organization"), Project: q.Get("project"),
+		Orgs: []string{s.cfg.Org}, Org: q.Get("organization"), Project: q.Get("project"),
 		TagName: q.Get("tagName"), TagValue: q.Get("tagValue"),
 	})
 	if err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
+		return
+	}
+	readable, err := s.readable(r, items)
+	if err != nil {
+		s.internalError(w, r, err)
 		return
 	}
 	resp := apitype.ListStacksResponse{Stacks: []apitype.StackSummary{}}
-	for _, it := range items {
+	for _, it := range readable {
 		resp.Stacks = append(resp.Stacks, apitype.StackSummary{
 			ID: it.ID, OrgName: it.Org, ProjectName: it.Project, StackName: it.Name,
 			LastUpdate: it.LastUpdate, ResourceCount: it.ResourceCount,
@@ -94,10 +106,30 @@ func (s *Server) listStacks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// readable keeps the stacks the requesting user may view.
+func (s *Server) readable(r *http.Request, items []store.StackListItem) ([]store.StackListItem, error) {
+	def, err := s.store.DefaultAccessLevel(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	grants, err := s.store.AllGrants(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	p := principalFrom(r)
+	var out []store.StackListItem
+	for _, it := range items {
+		if access.Allows(p.levelOn(def, grants[it.ID], it.Project, it.Name), access.ViewStack) {
+			out = append(out, it)
+		}
+	}
+	return out, nil
+}
+
 func (s *Server) projectExists(w http.ResponseWriter, r *http.Request) {
 	ok, err := s.store.ProjectExists(r.Context(), r.PathValue("org"), r.PathValue("project"))
 	if err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	if !ok {
@@ -113,6 +145,7 @@ func (s *Server) createStack(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}
+	auditTarget(r, r.PathValue("org")+"/"+r.PathValue("project")+"/"+req.StackName)
 	if !tokens.IsName(req.StackName) {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid stack name %q", req.StackName))
 		return
@@ -124,12 +157,12 @@ func (s *Server) createStack(w http.ResponseWriter, r *http.Request) {
 		ID: store.NewID(), Org: r.PathValue("org"), Project: r.PathValue("project"), Name: req.StackName,
 		Tags: req.Tags,
 	}
-	dek, err := s.keys.NewWrappedDEK(st.ID)
+	dek, provider, err := s.keys.NewWrappedDEK(r.Context(), st.ID)
 	if err != nil {
-		s.internalError(w, err)
+		s.keyServiceError(w, r, err)
 		return
 	}
-	st.DEK = dek
+	st.DEK, st.DEKProvider = dek, provider
 
 	var initial []byte
 	if req.State != nil {
@@ -140,12 +173,26 @@ func (s *Server) createStack(w http.ResponseWriter, r *http.Request) {
 		}
 		st.Version = 1
 	}
-	if err := s.store.CreateStack(r.Context(), st, initial); err != nil {
+	// Creating a stack needs a token that may write to it. The creator (the user, or the team for
+	// a team token) gets Admin on the new stack (ADR 0001).
+	p := principalFrom(r)
+	if !inScope(p.token.Stacks, st.Project, st.Name) || p.token.Level < access.Write {
+		writeError(w, http.StatusForbidden, "Forbidden: this token can't create stacks here")
+		return
+	}
+	var creator *access.Grant
+	switch p.token.Kind {
+	case accesstokens.Personal:
+		creator = &access.Grant{Kind: access.UserGrant, Name: p.user.Login}
+	case accesstokens.Team:
+		creator = &access.Grant{Kind: access.TeamGrant, Name: p.token.Owner}
+	}
+	if err := s.store.CreateStack(r.Context(), st, initial, creator); err != nil {
 		if errors.Is(err, store.ErrConflict) {
 			writeError(w, http.StatusConflict, fmt.Sprintf("Conflict: Stack '%s' already exists", req.StackName))
 			return
 		}
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, apitype.CreateStackResponse{})
@@ -175,7 +222,7 @@ func (s *Server) deleteStack(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if n, err := s.resourceCount(r, st, -1); err != nil {
-			s.internalError(w, err)
+			s.internalError(w, r, err)
 			return
 		} else if n > 0 {
 			// The CLI matches on this exact message to offer --force.
@@ -184,12 +231,9 @@ func (s *Server) deleteStack(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.store.DeleteStack(r.Context(), st.ID); err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
-	s.dekMu.Lock()
-	delete(s.dekCache, st.ID)
-	s.dekMu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -201,6 +245,8 @@ func (s *Server) renameStack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name, project := req.NewName, req.NewProject
+	auditDetail(r, "newName", name)
+	auditDetail(r, "newProject", project)
 	if name == "" {
 		name = st.Name
 	}
@@ -220,7 +266,7 @@ func (s *Server) renameStack(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "Conflict: a stack with that name already exists")
 			return
 		}
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -232,8 +278,9 @@ func (s *Server) updateTags(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	auditDetail(r, "tags", tags)
 	if err := s.store.SetTags(r.Context(), stackFrom(r).ID, tags); err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -255,9 +302,13 @@ func (s *Server) exportStack(w http.ResponseWriter, r *http.Request) {
 	}
 	b, _, err := s.store.LatestCheckpoint(r.Context(), st.ID, maxVersion)
 	if errors.Is(err, store.ErrNotFound) {
+		if maxVersion > 0 {
+			writeError(w, http.StatusNotFound, "Not Found: this version's checkpoint is no longer kept")
+			return
+		}
 		b = emptyDeployment
 	} else if err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -278,12 +329,12 @@ func (s *Server) importStack(w http.ResponseWriter, r *http.Request) {
 	}
 	b, err := json.Marshal(dep)
 	if err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	id, err := s.store.ImportDeployment(r.Context(), st.ID, b, countResources(dep.Deployment))
 	if err != nil {
-		s.notFoundOr(w, err)
+		s.notFoundOr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, apitype.ImportStackResponse{UpdateID: id})
@@ -294,7 +345,7 @@ func (s *Server) stackOutputs(w http.ResponseWriter, r *http.Request) {
 	resp := apitype.StackOutputsResponse{State: apitype.StackOutputsCompleted}
 	b, _, err := s.store.LatestCheckpoint(r.Context(), st.ID, st.Version)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	if err == nil {
@@ -357,7 +408,7 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 	}
 	ups, err := s.store.History(r.Context(), st.ID, pageSize, offset)
 	if err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	resp := apitype.GetHistoryResponse{Updates: []apitype.UpdateInfo{}}
@@ -374,7 +425,7 @@ type updateInfoResponse struct {
 func (s *Server) latestUpdate(w http.ResponseWriter, r *http.Request) {
 	ups, err := s.store.History(r.Context(), stackFrom(r).ID, 1, 0)
 	if err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	if len(ups) == 0 {
@@ -392,7 +443,7 @@ func (s *Server) updateByVersion(w http.ResponseWriter, r *http.Request) {
 	}
 	u, err := s.store.UpdateByVersion(r.Context(), stackFrom(r).ID, v)
 	if err != nil {
-		s.notFoundOr(w, err)
+		s.notFoundOr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, updateInfoResponse{Info: s.updateInfo(u)})
@@ -400,18 +451,62 @@ func (s *Server) updateByVersion(w http.ResponseWriter, r *http.Request) {
 
 // ---- secrets ----
 
-func (s *Server) cipherFor(st *store.Stack) (*keys.StackCipher, error) {
+// cipherFor returns a cipher for the stack's data key (every version), cached per server.
+// Entries are fresh for KeyCacheTTL; after that the keys are unwrapped again, but if the key
+// provider is unreachable the stale entry is still used for up to KeyCacheMaxStale (and a
+// warning logged), so a short outage of e.g. Cloud KMS doesn't break stacks that were in use. The cache key covers the
+// current wrapped key and version, so after a rewrap or rotation (by any server) the old entry is
+// never used again.
+func (s *Server) cipherFor(ctx context.Context, st *store.Stack) (*keys.StackCipher, error) {
+	sum := sha256.Sum256(st.DEK)
+	key := fmt.Sprintf("%s:%s:%d:%s", st.ID, st.DEKProvider, st.DEKVersion, hex.EncodeToString(sum[:8]))
 	s.dekMu.Lock()
-	defer s.dekMu.Unlock()
-	if c, ok := s.dekCache[st.ID]; ok {
-		return c, nil
+	cached, ok := s.dekCache[key]
+	s.dekMu.Unlock()
+	if ok && time.Since(cached.at) < s.cfg.KeyCacheTTL {
+		return cached.c, nil
 	}
-	c, err := s.keys.DEK(st.ID, st.DEK)
+	c, err := s.unwrapStackKeys(ctx, st)
+	if err != nil {
+		if ok && time.Since(cached.at) < s.cfg.KeyCacheTTL+s.cfg.KeyCacheMaxStale {
+			s.log.WarnContext(ctx, "key provider unavailable; using cached data key", "stack", st.ID, "err", err)
+			return cached.c, nil
+		}
+		return nil, err
+	}
+	s.dekMu.Lock()
+	if len(s.dekCache) >= maxCachedKeys {
+		clear(s.dekCache) // crude but bounded; unwrapping again is cheap enough
+	}
+	s.dekCache[key] = cachedCipher{c: c, at: time.Now()}
+	s.dekMu.Unlock()
+	return c, nil
+}
+
+func (s *Server) unwrapStackKeys(ctx context.Context, st *store.Stack) (*keys.StackCipher, error) {
+	wrapped, err := s.store.StackKeys(ctx, st)
 	if err != nil {
 		return nil, err
 	}
-	s.dekCache[st.ID] = c
-	return c, nil
+	versions := make([]keys.StackKey, len(wrapped))
+	for i, w := range wrapped {
+		versions[i] = keys.StackKey{Version: w.Version, Provider: w.Provider, Wrapped: w.Wrapped}
+	}
+	return s.keys.Cipher(ctx, st.ID, versions)
+}
+
+type cachedCipher struct {
+	c  *keys.StackCipher
+	at time.Time
+}
+
+const maxCachedKeys = 10000
+
+// keyServiceError reports a failure to reach the key provider as 503, so the CLI's retries kick
+// in and operators see an availability problem rather than a bug.
+func (s *Server) keyServiceError(w http.ResponseWriter, r *http.Request, err error) {
+	s.log.ErrorContext(r.Context(), "key provider error", "err", err)
+	writeError(w, http.StatusServiceUnavailable, "Service Unavailable: the key provider is unreachable")
 }
 
 func (s *Server) encrypt(w http.ResponseWriter, r *http.Request) {
@@ -420,14 +515,14 @@ func (s *Server) encrypt(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	c, err := s.cipherFor(stackFrom(r))
+	c, err := s.cipherFor(r.Context(), stackFrom(r))
 	if err != nil {
-		s.internalError(w, err)
+		s.keyServiceError(w, r, err)
 		return
 	}
 	ct, err := c.Encrypt(req.Plaintext)
 	if err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, apitype.EncryptValueResponse{Ciphertext: ct})
@@ -439,9 +534,10 @@ func (s *Server) decrypt(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	c, err := s.cipherFor(stackFrom(r))
+	auditDetail(r, "values", 1)
+	c, err := s.cipherFor(r.Context(), stackFrom(r))
 	if err != nil {
-		s.internalError(w, err)
+		s.keyServiceError(w, r, err)
 		return
 	}
 	pt, err := c.Decrypt(req.Ciphertext)
@@ -458,16 +554,16 @@ func (s *Server) batchEncrypt(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	c, err := s.cipherFor(stackFrom(r))
+	c, err := s.cipherFor(r.Context(), stackFrom(r))
 	if err != nil {
-		s.internalError(w, err)
+		s.keyServiceError(w, r, err)
 		return
 	}
 	resp := apitype.BatchEncryptResponse{Ciphertexts: make([][]byte, 0, len(req.Plaintexts))}
 	for _, pt := range req.Plaintexts {
 		ct, err := c.Encrypt(pt)
 		if err != nil {
-			s.internalError(w, err)
+			s.internalError(w, r, err)
 			return
 		}
 		resp.Ciphertexts = append(resp.Ciphertexts, ct)
@@ -481,9 +577,10 @@ func (s *Server) batchDecrypt(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	c, err := s.cipherFor(stackFrom(r))
+	auditDetail(r, "values", len(req.Ciphertexts))
+	c, err := s.cipherFor(r.Context(), stackFrom(r))
 	if err != nil {
-		s.internalError(w, err)
+		s.keyServiceError(w, r, err)
 		return
 	}
 	// The CLI looks results up by the base64 encoding of each ciphertext.
@@ -526,7 +623,7 @@ func (s *Server) createUpdate(kind string) http.HandlerFunc {
 		u := &store.Update{ID: store.NewID(), StackID: stackFrom(r).ID, Kind: kind, Status: "not started",
 			Program: prog}
 		if err := s.store.CreateUpdate(r.Context(), u); err != nil {
-			s.internalError(w, err)
+			s.internalError(w, r, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, apitype.UpdateProgramResponse{UpdateID: u.ID})
@@ -543,7 +640,7 @@ func (s *Server) loadUpdate(w http.ResponseWriter, r *http.Request) (*store.Upda
 	}
 	u, err := s.store.GetUpdate(r.Context(), stackFrom(r).ID, r.PathValue("updateID"))
 	if err != nil {
-		s.notFoundOr(w, err)
+		s.notFoundOr(w, r, err)
 		return nil, false
 	}
 	return u, true
@@ -552,6 +649,13 @@ func (s *Server) loadUpdate(w http.ResponseWriter, r *http.Request) (*store.Upda
 func (s *Server) startUpdate(w http.ResponseWriter, r *http.Request) {
 	u, ok := s.loadUpdate(w, r)
 	if !ok {
+		return
+	}
+	auditDetail(r, "operation", u.ID)
+	auditDetail(r, "kind", u.Kind)
+	// The route only checked for preview access; operations that change the stack need more.
+	if u.Kind != "preview" && !access.Allows(levelFrom(r), access.ChangeStack) {
+		forbidden(w, access.ChangeStack)
 		return
 	}
 	var req apitype.StartUpdateRequest
@@ -566,9 +670,15 @@ func (s *Server) startUpdate(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "Conflict: Another update is currently in progress.")
 			return
 		}
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
+	if rec := auditFrom(r.Context()); rec != nil {
+		if err := s.store.SetOperationStarter(r.Context(), u.ID, rec.entry.ActorKind, rec.entry.Actor); err != nil {
+			s.log.Warn("could not record who started an operation", "err", err)
+		}
+	}
+	auditDetail(r, "version", version)
 	// JournalVersion is left at 0: we don't support journaling, so the CLI sends full checkpoints.
 	writeJSON(w, http.StatusOK, apitype.StartUpdateResponse{Version: version, Token: tok, TokenExpiration: exp})
 }
@@ -590,12 +700,14 @@ func (s *Server) cancelUpdate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	auditDetail(r, "operation", u.ID)
+	auditDetail(r, "kind", u.Kind)
 	if u.Status != "running" && u.Status != "not started" {
 		writeError(w, http.StatusConflict, fmt.Sprintf("Conflict: update is already %s", u.Status))
 		return
 	}
 	if err := s.store.CancelUpdate(r.Context(), u); err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -618,11 +730,12 @@ func (s *Server) patchCheckpoint(w http.ResponseWriter, r *http.Request) {
 	b, err := json.Marshal(apitype.UntypedDeployment{Version: req.Version, Features: req.Features,
 		Deployment: req.Deployment})
 	if err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
+	obs.CheckpointBytes.WithLabelValues("full").Observe(float64(len(b)))
 	if err := s.store.SaveCheckpoint(r.Context(), u, b); err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -663,13 +776,13 @@ func (s *Server) saveEvents(w http.ResponseWriter, r *http.Request, events []jso
 		seqs[i] = head.Sequence
 		if head.SummaryEvent != nil && len(head.SummaryEvent.ResourceChanges) > 0 {
 			if err := s.store.SetResourceChanges(r.Context(), u.ID, head.SummaryEvent.ResourceChanges); err != nil {
-				s.internalError(w, err)
+				s.internalError(w, r, err)
 				return
 			}
 		}
 	}
 	if err := s.store.SaveEvents(r.Context(), u.ID, events, seqs); err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -688,7 +801,7 @@ func (s *Server) renewLease(w http.ResponseWriter, r *http.Request) {
 	}
 	exp, err := s.store.RenewLease(r.Context(), u.ID, d)
 	if err != nil {
-		s.notFoundOr(w, err)
+		s.notFoundOr(w, r, err)
 		return
 	}
 	_, tok, _ := strings.Cut(r.Header.Get("Authorization"), " ")
@@ -703,6 +816,7 @@ func (s *Server) completeUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status := string(req.Status)
+	auditDetail(r, "status", status)
 	switch status {
 	case "succeeded", "failed", "cancelled":
 	default:
@@ -713,13 +827,13 @@ func (s *Server) completeUpdate(w http.ResponseWriter, r *http.Request) {
 	if u.Kind != "preview" {
 		n, err := s.resourceCount(r, stackFrom(r), u.Version)
 		if err != nil {
-			s.internalError(w, err)
+			s.internalError(w, r, err)
 			return
 		}
 		count = n
 	}
 	if err := s.store.CompleteUpdate(r.Context(), u, status, count); err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

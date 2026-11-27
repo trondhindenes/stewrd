@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"stewrd/internal/obs"
 	"strconv"
 	"time"
 
@@ -21,10 +22,7 @@ import (
 //	event: status  {"status": "...", "now": <server unix secs>}
 //	event: done    the update finished; the client reloads for the final page
 
-const (
-	livePoll      = 400 * time.Millisecond
-	liveHeartbeat = 15 * time.Second
-)
+const liveHeartbeat = 15 * time.Second
 
 func (c *Console) liveByVersion(w http.ResponseWriter, r *http.Request, v viewer, st stackCtx) {
 	version, err := strconv.Atoi(r.PathValue("version"))
@@ -70,6 +68,8 @@ func (c *Console) liveStream(w http.ResponseWriter, r *http.Request, u *store.Up
 	h.Set("Cache-Control", "no-cache")
 	h.Set("X-Accel-Buffering", "no") // don't let a reverse proxy buffer the stream
 	w.WriteHeader(http.StatusOK)
+	obs.LiveConnections.Inc()
+	defer obs.LiveConnections.Dec()
 
 	var pos int64
 	if id, err := strconv.ParseInt(r.Header.Get("Last-Event-ID"), 10, 64); err == nil && id > 0 {
@@ -92,7 +92,11 @@ func (c *Console) liveStream(w http.ResponseWriter, r *http.Request, u *store.Up
 	}
 
 	ctx := r.Context()
-	ticker := time.NewTicker(livePoll)
+	// Woken by Postgres notifications for this operation (from any app server), with a slow
+	// fallback poll for lease expiry and anything a dropped connection might have missed.
+	changed, unsubscribe := c.store.Subscribe(u.ID)
+	defer unsubscribe()
+	ticker := time.NewTicker(c.opts.LiveFallbackPoll)
 	defer ticker.Stop()
 	lastBeat := time.Now()
 	lastStatus := ""
@@ -147,6 +151,9 @@ func (c *Console) liveStream(w http.ResponseWriter, r *http.Request, u *store.Up
 		select {
 		case <-ctx.Done():
 			return
+		case <-c.shutdown:
+			return // the browser's EventSource reconnects, normally to another server
+		case <-changed:
 		case <-ticker.C:
 		}
 	}

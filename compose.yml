@@ -1,0 +1,49 @@
+# Local development and test dependencies for stewrd.
+#
+#   docker compose up -d        # start
+#   docker compose down -v      # stop and delete data
+#
+# Host ports are configurable so they don't clash with other projects.
+name: stewrd
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: stewrd
+      POSTGRES_PASSWORD: stewrd
+      POSTGRES_DB: stewrd
+    ports:
+      - "127.0.0.1:${STEWRD_PG_PORT:-55432}:5432"
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U stewrd -d stewrd"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Stand-in for Google Cloud Storage, where checkpoints are kept. stewrd talks to it when
+  # STORAGE_EMULATOR_HOST is set (as `make run` and `make test` do).
+  gcs:
+    image: fsouza/fake-gcs-server:1.52.2
+    command: ["-scheme", "http", "-port", "4443", "-public-host", "127.0.0.1:${STEWRD_GCS_PORT:-54443}", "-backend", "filesystem", "-filesystem-root", "/storage"]
+    ports:
+      - "127.0.0.1:${STEWRD_GCS_PORT:-54443}:4443"
+    volumes:
+      - gcs:/storage
+
+  # Optional local identity provider for single sign-on: `docker compose --profile sso up -d`.
+  # Then run stewrd with STEWRD_OIDC_ISSUER=http://127.0.0.1:5556/dex (see the README).
+  dex:
+    profiles: ["sso"]
+    image: ghcr.io/dexidp/dex:v2.41.1
+    command: ["dex", "serve", "/etc/dex/config.yml"]
+    ports:
+      - "127.0.0.1:5556:5556"
+    volumes:
+      - ./dev/dex.yml:/etc/dex/config.yml:ro
+
+volumes:
+  postgres:
+  gcs:

@@ -1,0 +1,21 @@
+# A local identity provider for trying single sign-on (docker compose --profile sso up -d).
+# The mock connector signs everyone in as "Kilgore Trout" (login kilgore, group "authors")
+# without a password. Not for production.
+issuer: http://127.0.0.1:5556/dex
+storage:
+  type: memory
+web:
+  http: 0.0.0.0:5556
+oauth2:
+  skipApprovalScreen: true
+staticClients:
+  - id: stewrd
+    name: stewrd (local)
+    secret: stewrd-dev-secret
+    redirectURIs:
+      - http://127.0.0.1:8080/auth/callback
+      - http://localhost:8080/auth/callback
+connectors:
+  - type: mockCallback
+    id: mock
+    name: Example

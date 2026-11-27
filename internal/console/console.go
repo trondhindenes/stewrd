@@ -5,6 +5,7 @@
 package console
 
 import (
+	"context"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -12,16 +13,20 @@ import (
 	"html/template"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pulumi/pulumi/sdk/v3/go/common/apitype"
 
+	"stewrd/internal/access"
 	"stewrd/internal/store"
+	"stewrd/internal/tokens"
 )
 
 //go:embed templates/*.html
@@ -30,21 +35,66 @@ var templateFS embed.FS
 //go:embed static/*
 var staticFS embed.FS
 
-const (
-	cookieName = "stewrd_session"
-	sessionTTL = 12 * time.Hour
-)
+const cookieName = "stewrd_session"
 
 type Console struct {
-	store   *store.Store
-	orgsFor func(login string) []string
-	log     *slog.Logger
-	pages   map[string]*template.Template
+	store *store.Store
+	org   string // the installation's org
+	log   *slog.Logger
+	pages map[string]*template.Template
+	opts  Options
+
+	shutdownOnce sync.Once
+	shutdown     chan struct{}
+	sso          *ssoClient
 }
 
-func New(st *store.Store, orgsFor func(string) []string, log *slog.Logger) (*Console, error) {
-	c := &Console{store: st, orgsFor: orgsFor, log: log, pages: map[string]*template.Template{}}
-	for _, page := range []string{"login", "stacks", "overview", "resources", "updates", "update"} {
+// Options tunes the console. The zero value is a sensible default.
+type Options struct {
+	// LiveFallbackPoll is how often a live view re-checks the database even without a
+	// notification (to notice expired leases, or a missed notification). Default 5s.
+	LiveFallbackPoll time.Duration
+	// Warning, if set, is shown as a banner on every page to org admins (e.g. "the master key
+	// is in a local file").
+	Warning string
+	// Audit records an audit entry. Default: store it. The server passes its own, which also
+	// streams entries.
+	Audit func(context.Context, *store.AuditEntry)
+	// SSO, if set, enables sign-in with an OpenID Connect identity provider.
+	SSO *SSOConfig
+	// DisableTokenLogin turns off signing in to the console with an access token (with SSO).
+	DisableTokenLogin bool
+	// SessionTTL is how long a console session lasts. Default 8h.
+	SessionTTL time.Duration
+	// PublicURL is the console's external URL (e.g. https://pulumi.example.com), used for the
+	// SSO callback and to always mark cookies Secure on https. Default: derived from requests.
+	PublicURL string
+}
+
+func New(st *store.Store, org string, log *slog.Logger, opts ...Options) (*Console, error) {
+	c := &Console{store: st, org: org, log: log, pages: map[string]*template.Template{},
+		shutdown: make(chan struct{})}
+	if len(opts) > 0 {
+		c.opts = opts[0]
+	}
+	if c.opts.LiveFallbackPoll <= 0 {
+		c.opts.LiveFallbackPoll = 5 * time.Second
+	}
+	if c.opts.SessionTTL <= 0 {
+		c.opts.SessionTTL = 8 * time.Hour
+	}
+	if c.opts.SSO != nil {
+		c.sso = &ssoClient{cfg: *c.opts.SSO}
+	}
+	if c.opts.Audit == nil {
+		c.opts.Audit = func(ctx context.Context, e *store.AuditEntry) {
+			if err := st.AppendAudit(ctx, e); err != nil {
+				log.Error("AUDIT: could not record entry", "err", err, "action", e.Action)
+			}
+		}
+	}
+	for _, page := range []string{"login", "stacks", "overview", "resources", "updates", "update",
+		"members", "teams", "access", "tokens", "audit", "clilogin"} {
 		t, err := template.New("layout.html").Funcs(funcs).ParseFS(templateFS,
 			"templates/layout.html", "templates/partials.html", "templates/"+page+".html")
 		if err != nil {
@@ -55,6 +105,12 @@ func New(st *store.Store, orgsFor func(string) []string, log *slog.Logger) (*Con
 	return c, nil
 }
 
+// Shutdown ends every open live stream, so browsers reconnect (to another server) while the HTTP
+// server waits for ordinary requests to finish. Register it with http.Server.RegisterOnShutdown.
+func (c *Console) Shutdown() {
+	c.shutdownOnce.Do(func() { close(c.shutdown) })
+}
+
 func (c *Console) Handler() http.Handler {
 	mux := http.NewServeMux()
 	static, _ := fs.Sub(staticFS, "static")
@@ -62,6 +118,14 @@ func (c *Console) Handler() http.Handler {
 	mux.HandleFunc("GET /login", c.loginPage)
 	mux.HandleFunc("POST /login", c.login)
 	mux.HandleFunc("POST /logout", c.logout)
+	if c.sso != nil {
+		mux.HandleFunc("GET /auth/login", c.ssoLogin)
+		mux.HandleFunc("GET /auth/callback", c.ssoCallback)
+	}
+	// The pulumi CLI's browser login (works with any sign-in method).
+	mux.HandleFunc("GET /cli-login", c.auth(c.cliLoginPage))
+	mux.HandleFunc("POST /cli-login", c.auth(c.cliLogin))
+	mux.HandleFunc("GET /welcome/cli", c.auth(c.cliWelcome))
 	mux.HandleFunc("GET /{$}", c.auth(c.stacks))
 	mux.HandleFunc("GET /{org}", c.auth(c.stacks))
 	mux.HandleFunc("GET /{org}/{project}/{stack}", c.auth(c.withStack(c.overview)))
@@ -71,10 +135,50 @@ func (c *Console) Handler() http.Handler {
 	mux.HandleFunc("GET /{org}/{project}/{stack}/previews/{updateID}", c.auth(c.withStack(c.preview)))
 	mux.HandleFunc("GET /{org}/{project}/{stack}/updates/{version}/live", c.auth(c.withStack(c.liveByVersion)))
 	mux.HandleFunc("GET /{org}/{project}/{stack}/previews/{updateID}/live", c.auth(c.withStack(c.liveByID)))
+	mux.HandleFunc("GET /{org}/{project}/{stack}/access", c.auth(c.withStack(c.accessPage)))
+	mux.HandleFunc("POST /{org}/{project}/{stack}/access", c.auth(c.withStack(c.setAccess)))
+
+	// Org administration (org admins only).
+	mux.HandleFunc("GET /settings/members", c.auth(c.admin(c.membersPage)))
+	mux.HandleFunc("POST /settings/members", c.auth(c.admin(c.addMember)))
+	mux.HandleFunc("POST /settings/members/{login}", c.auth(c.admin(c.updateMember)))
+	mux.HandleFunc("POST /settings/default-access", c.auth(c.admin(c.setDefaultAccess)))
+	mux.HandleFunc("GET /settings/tokens", c.auth(c.tokensPage))
+	mux.HandleFunc("POST /settings/tokens", c.auth(c.createToken))
+	mux.HandleFunc("POST /settings/tokens/{id}/revoke", c.auth(c.revokeToken))
+	mux.HandleFunc("POST /settings/token-lifetime", c.auth(c.admin(c.setTokenLifetime)))
+	mux.HandleFunc("GET /settings/audit", c.auth(c.admin(c.auditPage)))
+	mux.HandleFunc("GET /settings/audit/export", c.auth(c.admin(c.auditExport)))
+	mux.HandleFunc("GET /settings/teams", c.auth(c.admin(c.teamsPage)))
+	mux.HandleFunc("POST /settings/teams", c.auth(c.admin(c.createTeam)))
+	mux.HandleFunc("POST /settings/teams/{team}/members", c.auth(c.admin(c.addTeamMember)))
+	mux.HandleFunc("POST /settings/teams/{team}/members/{login}/remove", c.auth(c.admin(c.removeTeamMember)))
+	mux.HandleFunc("POST /settings/teams/{team}/delete", c.auth(c.admin(c.deleteTeam)))
+
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		c.notFound(w, r, "Page not found")
 	})
-	return securityHeaders(mux)
+	return securityHeaders(sameOrigin(mux))
+}
+
+// sameOrigin rejects state-changing requests that come from another site (CSRF). Session cookies
+// are SameSite=Lax too; this also covers browsers and setups where that isn't enough.
+func sameOrigin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+				http.Error(w, "cross-site request refused", http.StatusForbidden)
+				return
+			}
+			if o := r.Header.Get("Origin"); o != "" {
+				if u, err := url.Parse(o); err != nil || u.Host != r.Host {
+					http.Error(w, "cross-site request refused", http.StatusForbidden)
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func securityHeaders(next http.Handler) http.Handler {
@@ -90,33 +194,46 @@ func securityHeaders(next http.Handler) http.Handler {
 
 // ---- auth ----
 
+// viewer is the signed-in user.
 type viewer struct {
 	Login string
-	Orgs  []string
+	Role  access.Role
+	Org   string
+	user  *store.User
 }
 
-func (v viewer) memberOf(org string) bool {
-	for _, o := range v.Orgs {
-		if o == org {
-			return true
-		}
-	}
-	return false
-}
+func (v viewer) IsAdmin() bool { return v.Role == access.RoleAdmin }
 
 type ctxHandler func(w http.ResponseWriter, r *http.Request, v viewer)
 
+// auth requires a console session for an enabled user.
 func (c *Console) auth(h ctxHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		ck, err := r.Cookie(cookieName)
-		if err == nil {
+		if ck, err := r.Cookie(cookieName); err == nil {
 			if login, err := c.store.LookupSession(r.Context(), ck.Value); err == nil {
-				h(w, r, viewer{Login: login, Orgs: c.orgsFor(login)})
-				return
+				if u, err := c.store.GetUser(r.Context(), login); err == nil && !u.Disabled {
+					h(w, r, viewer{Login: u.Login, Role: u.Role, Org: c.org, user: u})
+					return
+				}
 			}
 		}
 		http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
 	}
+}
+
+// admin requires an org admin.
+func (c *Console) admin(h ctxHandler) ctxHandler {
+	return func(w http.ResponseWriter, r *http.Request, v viewer) {
+		if !v.IsAdmin() {
+			c.forbidden(w, v, "Only org admins can manage members and teams.")
+			return
+		}
+		h(w, r, v)
+	}
+}
+
+func (c *Console) forbidden(w http.ResponseWriter, v viewer, msg string) {
+	c.render(w, http.StatusForbidden, "stacks", map[string]any{"Viewer": v, "Forbidden": msg})
 }
 
 func safeNext(next string) string {
@@ -127,26 +244,64 @@ func safeNext(next string) string {
 }
 
 func (c *Console) loginPage(w http.ResponseWriter, r *http.Request) {
-	c.render(w, http.StatusOK, "login", map[string]any{"Next": safeNext(r.URL.Query().Get("next"))})
+	c.render(w, http.StatusOK, "login", c.loginData(safeNext(r.URL.Query().Get("next"))))
+}
+
+func (c *Console) loginData(next string) map[string]any {
+	return map[string]any{"Next": next, "SSO": c.sso != nil, "TokenLogin": !c.opts.DisableTokenLogin}
+}
+
+// startSession signs login in to the console.
+func (c *Console) startSession(w http.ResponseWriter, r *http.Request, login string) error {
+	sid, err := c.store.CreateSession(r.Context(), login, c.opts.SessionTTL)
+	if err != nil {
+		return err
+	}
+	secure := r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" ||
+		strings.HasPrefix(c.opts.PublicURL, "https://")
+	http.SetCookie(w, &http.Cookie{
+		Name: cookieName, Value: sid, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		Secure: secure, MaxAge: int(c.opts.SessionTTL.Seconds()),
+	})
+	return nil
 }
 
 func (c *Console) login(w http.ResponseWriter, r *http.Request) {
-	next := safeNext(r.FormValue("next"))
-	tok := strings.TrimSpace(r.FormValue("token"))
-	login, _, err := c.store.LookupToken(r.Context(), tok)
-	if tok == "" || err != nil {
-		c.render(w, http.StatusUnauthorized, "login", map[string]any{"Next": next, "Error": "That access token isn't valid."})
+	if c.opts.DisableTokenLogin {
+		http.Error(w, "signing in with a token is turned off; use single sign-on", http.StatusForbidden)
 		return
 	}
-	sid, err := c.store.CreateSession(r.Context(), login, sessionTTL)
-	if err != nil {
+	next := safeNext(r.FormValue("next"))
+	tok := strings.TrimSpace(r.FormValue("token"))
+	// Only personal tokens can sign in to the console; team and org tokens are for automation.
+	var login string
+	ip := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		ip = h
+	}
+	t, err := c.store.LookupAccessToken(r.Context(), tok, ip)
+	if err == nil && t.Kind != tokens.Personal {
+		err = store.ErrNotFound
+	}
+	if err == nil {
+		login = t.Owner
+		if u, uerr := c.store.GetUser(r.Context(), login); uerr != nil || u.Disabled {
+			err = store.ErrNotFound
+		}
+	}
+	if tok == "" || err != nil {
+		c.record(r, &store.AuditEntry{ActorKind: "anonymous", Action: "console.sign-in", Result: "failed"})
+		data := c.loginData(next)
+		data["Error"] = "That access token isn't valid."
+		c.render(w, http.StatusUnauthorized, "login", data)
+		return
+	}
+	if err := c.startSession(w, r, login); err != nil {
 		c.serverError(w, err)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name: cookieName, Value: sid, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode,
-		Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https", MaxAge: int(sessionTTL.Seconds()),
-	})
+	c.record(r, &store.AuditEntry{ActorKind: "user", Actor: login, TokenID: t.ID, Action: "console.sign-in",
+		Result: "ok"})
 	http.Redirect(w, r, next, http.StatusSeeOther)
 }
 
@@ -161,6 +316,9 @@ func (c *Console) logout(w http.ResponseWriter, r *http.Request) {
 // ---- rendering ----
 
 func (c *Console) render(w http.ResponseWriter, status int, page string, data map[string]any) {
+	if v, ok := data["Viewer"].(viewer); ok && c.opts.Warning != "" && v.IsAdmin() {
+		data["Warning"] = c.opts.Warning
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := c.pages[page].ExecuteTemplate(w, "layout.html", data); err != nil {
@@ -193,12 +351,22 @@ type stackRow struct {
 
 func (c *Console) stacks(w http.ResponseWriter, r *http.Request, v viewer) {
 	org := r.PathValue("org")
-	if org != "" && !v.memberOf(org) {
+	if org != "" && org != c.org {
 		c.notFound(w, r, fmt.Sprintf("Organization %q not found", org))
 		return
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	items, err := c.store.ListStacks(r.Context(), store.StackListFilter{Orgs: v.Orgs, Org: org})
+	items, err := c.store.ListStacks(r.Context(), store.StackListFilter{Orgs: []string{c.org}})
+	if err != nil {
+		c.serverError(w, err)
+		return
+	}
+	def, err := c.store.DefaultAccessLevel(r.Context())
+	if err != nil {
+		c.serverError(w, err)
+		return
+	}
+	grants, err := c.store.AllGrants(r.Context())
 	if err != nil {
 		c.serverError(w, err)
 		return
@@ -206,6 +374,9 @@ func (c *Console) stacks(w http.ResponseWriter, r *http.Request, v viewer) {
 	var rows []stackRow
 	projects := map[string]bool{}
 	for _, it := range items {
+		if !access.Allows(access.Effective(v.user.Subject(), def, grants[it.ID]), access.ViewStack) {
+			continue
+		}
 		full := it.Org + "/" + it.Project + "/" + it.Name
 		if q != "" && !strings.Contains(strings.ToLower(full), strings.ToLower(q)) {
 			continue
@@ -241,27 +412,42 @@ type stackCtx struct {
 	Locked bool
 	// LiveURL links to the running update's page, when there is one.
 	LiveURL string
+	// Level is the viewer's access level on the stack.
+	Level access.Level
 }
+
+// CanManageAccess reports whether the viewer may change who has access to the stack.
+func (s stackCtx) CanManageAccess() bool { return access.Allows(s.Level, access.ManageAccess) }
 
 type stackHandler func(w http.ResponseWriter, r *http.Request, v viewer, st stackCtx)
 
 func (c *Console) withStack(h stackHandler) ctxHandler {
 	return func(w http.ResponseWriter, r *http.Request, v viewer) {
 		org, project, name := r.PathValue("org"), r.PathValue("project"), r.PathValue("stack")
-		if !v.memberOf(org) {
-			c.notFound(w, r, fmt.Sprintf("Stack %s/%s/%s not found", org, project, name))
+		notFound := func() { c.notFound(w, r, fmt.Sprintf("Stack %s/%s/%s not found", org, project, name)) }
+		if org != c.org {
+			notFound()
 			return
 		}
 		st, err := c.store.GetStack(r.Context(), org, project, name)
 		if errors.Is(err, store.ErrNotFound) {
-			c.notFound(w, r, fmt.Sprintf("Stack %s/%s/%s not found", org, project, name))
+			notFound()
 			return
 		}
 		if err != nil {
 			c.serverError(w, err)
 			return
 		}
-		sc := stackCtx{Stack: st, Path: "/" + org + "/" + project + "/" + name}
+		level, err := c.levelOn(r, v, st)
+		if err != nil {
+			c.serverError(w, err)
+			return
+		}
+		if level == access.None {
+			notFound() // don't reveal stacks the viewer can't see
+			return
+		}
+		sc := stackCtx{Stack: st, Path: "/" + org + "/" + project + "/" + name, Level: level}
 		if st.ActiveUpdate != "" {
 			if u, err := c.store.GetUpdate(r.Context(), st.ID, st.ActiveUpdate); err == nil &&
 				u.Status == "running" && u.LeaseExpires > time.Now().Unix() {
@@ -275,6 +461,18 @@ func (c *Console) withStack(h stackHandler) ctxHandler {
 		}
 		h(w, r, v, sc)
 	}
+}
+
+func (c *Console) levelOn(r *http.Request, v viewer, st *store.Stack) (access.Level, error) {
+	def, err := c.store.DefaultAccessLevel(r.Context())
+	if err != nil {
+		return access.None, err
+	}
+	grants, err := c.store.StackGrants(r.Context(), st.ID)
+	if err != nil {
+		return access.None, err
+	}
+	return access.Effective(v.user.Subject(), def, grants), nil
 }
 
 func (c *Console) basePage(v viewer, st stackCtx, tab string) map[string]any {
@@ -434,6 +632,7 @@ func (c *Console) renderUpdate(w http.ResponseWriter, r *http.Request, v viewer,
 	data := c.basePage(v, st, "updates")
 	data["Update"] = updateRows([]*store.Update{u})[0]
 	data["IsPreview"] = preview
+	data["EventsExpired"] = u.EventsExpired
 	// While the update runs, the page streams progress instead of showing the stored timeline.
 	if !terminal(u.Status) {
 		data["Live"] = true

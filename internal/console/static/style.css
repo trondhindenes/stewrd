@@ -256,3 +256,21 @@ a.badge:hover { text-decoration: none; filter: brightness(0.97); }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spin { animation: none; border-right-color: currentColor; opacity: .5; } }
 #live-counts .chg { font-family: inherit; font-size: 14px; }
+
+.banner { background: var(--warn-bg); color: var(--warn); border: 1px solid currentColor; border-radius: var(--radius); padding: 10px 14px; margin-bottom: 20px; font-weight: 600; }
+
+/* settings / access forms */
+form.inline { display: inline-flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 0; }
+input[name], select[name] { font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 6px 9px; }
+button.small { padding: 4px 10px; font-size: 13px; }
+button.secondary { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); }
+.panel h2 form.inline { font-weight: 400; }
+.flash { background: var(--accent-soft); color: var(--accent); border-radius: 6px; padding: 8px 12px; }
+ul.members { list-style: none; padding: 0; margin: 0 0 12px; display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.tokenform { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.newtoken { border-color: var(--ok); }
+.secretvalue { background: var(--surface-2); padding: 10px 12px; border-radius: 6px; font-size: 14px; user-select: all; word-break: break-all; }
+.audit td.details { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+a.button { display: block; text-align: center; font-weight: 600; background: var(--accent); color: var(--surface); border-radius: 6px; padding: 9px; margin-top: 16px; }
+a.button:hover { text-decoration: none; filter: brightness(1.05); }
+.login .divider { text-align: center; margin: 18px 0 4px; }

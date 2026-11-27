@@ -1,0 +1,40 @@
+{{define "content"}}
+{{template "stackhead" .}}
+{{with .Flash}}<p class="flash" role="status">{{.}}</p>{{end}}
+<section class="panel">
+  <h2>Who can use this stack</h2>
+  <p class="muted">Every member has <b>{{.DefaultAccess}}</b> access by default. Org admins have admin access to every stack.
+    Read lets people view the stack, read its outputs and secrets, and run previews; write also runs updates and destroys, and renames the stack; admin also deletes it and manages access.
+    Your access: <b>{{.Stack.Level}}</b>.</p>
+  {{if .Grants}}
+  <table class="grid">
+    <thead><tr><th>Who</th><th>Kind</th><th>Access</th></tr></thead>
+    <tbody>
+    {{range .Grants}}
+    <tr>
+      <td class="strong">{{.Name}}</td>
+      <td>{{.Kind}}</td>
+      <td>{{if $.Stack.CanManageAccess}}
+        <form method="post" action="{{$.Stack.Path}}/access" class="inline">
+          <input type="hidden" name="kind" value="{{.Kind}}"><input type="hidden" name="name" value="{{.Name}}">
+          {{template "levelselect" dict "Sel" .Level "WithNone" true}}
+          <button type="submit" class="small">Save</button>
+        </form>{{else}}{{.Level}}{{end}}</td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}<p class="muted">No one has been given specific access.</p>{{end}}
+</section>
+{{if .Stack.CanManageAccess}}
+<section class="panel">
+  <h2>Give access</h2>
+  <form method="post" action="{{.Stack.Path}}/access" class="inline">
+    <select name="kind" aria-label="User or team"><option value="team">team</option><option value="user">user</option></select>
+    <input name="name" placeholder="team or login" aria-label="Team or login" required>
+    {{template "levelselect" dict "Sel" "read" "WithNone" false}}
+    <button type="submit">Give access</button>
+  </form>
+</section>
+{{end}}
+{{end}}
