@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -53,17 +52,19 @@ func run(args []string) error {
 	}
 }
 
-func openStore(dataDir string) (*store.Store, error) {
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return nil, err
+// openStore connects to Postgres. The URL comes from -database / STEWRD_DATABASE_URL.
+func openStore(dsn string) (*store.Store, error) {
+	if dsn == "" {
+		return nil, errors.New("no database configured: set STEWRD_DATABASE_URL (or -database) to a Postgres URL")
 	}
-	return store.Open(filepath.Join(dataDir, "pulumi.db"))
+	return store.Open(context.Background(), dsn)
 }
 
 func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := fs.String("addr", env("STEWRD_ADDR", ":"+env("PORT", "8080")), "listen address")
-	dataDir := fs.String("data", env("STEWRD_DATA_DIR", "./data"), "data directory (SQLite db, master key)")
+	dataDir := fs.String("data", env("STEWRD_DATA_DIR", "./data"), "data directory (master key file)")
+	dbURL := fs.String("database", env("STEWRD_DATABASE_URL", ""), "Postgres connection URL")
 	user := fs.String("user", env("STEWRD_USER", "admin"), "login for the bootstrap token")
 	orgs := fs.String("orgs", env("STEWRD_ORGS", ""), "comma-separated orgs every user belongs to")
 	defaultOrg := fs.String("default-org", env("STEWRD_DEFAULT_ORG", ""), "default org (defaults to user login)")
@@ -72,12 +73,15 @@ func serve(args []string) error {
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	st, err := openStore(*dataDir)
+	st, err := openStore(*dbURL)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
 
+	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
+		return err
+	}
 	kr, err := keys.LoadMaster(os.Getenv("STEWRD_MASTER_KEY"), *dataDir)
 	if err != nil {
 		return err
@@ -140,12 +144,12 @@ func token(args []string) error {
 		return errors.New("usage: stewrd token create [-user U] [-name N]")
 	}
 	fs := flag.NewFlagSet("token create", flag.ExitOnError)
-	dataDir := fs.String("data", env("STEWRD_DATA_DIR", "./data"), "data directory")
+	dbURL := fs.String("database", env("STEWRD_DATABASE_URL", ""), "Postgres connection URL")
 	user := fs.String("user", env("STEWRD_USER", "admin"), "user login the token belongs to")
 	name := fs.String("name", "cli", "token name")
 	_ = fs.Parse(args[1:])
 
-	st, err := openStore(*dataDir)
+	st, err := openStore(*dbURL)
 	if err != nil {
 		return err
 	}

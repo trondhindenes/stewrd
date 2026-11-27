@@ -1,4 +1,5 @@
-// Package store persists stacks, updates, checkpoints, events and access tokens in SQLite.
+// Package store persists stacks, operations, checkpoints, events, access tokens and console
+// sessions in Postgres. It is the only package that contains SQL.
 package store
 
 import (
@@ -6,14 +7,19 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"github.com/jackc/pgx/v5/pgconn"
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 var (
@@ -25,76 +31,100 @@ type Store struct {
 	db *sql.DB
 }
 
-const schema = `
-CREATE TABLE IF NOT EXISTS tokens (
-	hash       TEXT PRIMARY KEY,
-	user_login TEXT NOT NULL,
-	name       TEXT NOT NULL,
-	created    INTEGER NOT NULL,
-	last_used  INTEGER
-);
-CREATE TABLE IF NOT EXISTS sessions (
-	hash       TEXT PRIMARY KEY,
-	user_login TEXT NOT NULL,
-	expires    INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS stacks (
-	id            TEXT PRIMARY KEY,
-	org           TEXT NOT NULL,
-	project       TEXT NOT NULL,
-	name          TEXT NOT NULL,
-	tags          TEXT NOT NULL DEFAULT '{}',
-	version       INTEGER NOT NULL DEFAULT 0,
-	active_update TEXT NOT NULL DEFAULT '',
-	dek           BLOB NOT NULL,
-	created       INTEGER NOT NULL,
-	UNIQUE(org, project, name)
-);
-CREATE TABLE IF NOT EXISTS updates (
-	id               TEXT PRIMARY KEY,
-	stack_id         TEXT NOT NULL REFERENCES stacks(id) ON DELETE CASCADE,
-	kind             TEXT NOT NULL,
-	status           TEXT NOT NULL,
-	version          INTEGER NOT NULL DEFAULT 0,
-	created          INTEGER NOT NULL,
-	start_time       INTEGER NOT NULL DEFAULT 0,
-	end_time         INTEGER NOT NULL DEFAULT 0,
-	program          TEXT NOT NULL DEFAULT '{}',
-	lease_hash       TEXT NOT NULL DEFAULT '',
-	lease_expires    INTEGER NOT NULL DEFAULT 0,
-	resource_changes TEXT NOT NULL DEFAULT '',
-	resource_count   INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS updates_stack ON updates(stack_id, version);
-CREATE TABLE IF NOT EXISTS checkpoints (
-	stack_id   TEXT NOT NULL REFERENCES stacks(id) ON DELETE CASCADE,
-	version    INTEGER NOT NULL,
-	deployment BLOB NOT NULL,
-	PRIMARY KEY (stack_id, version)
-);
-CREATE TABLE IF NOT EXISTS events (
-	update_id TEXT NOT NULL REFERENCES updates(id) ON DELETE CASCADE,
-	seq       INTEGER NOT NULL,
-	body      TEXT NOT NULL,
-	PRIMARY KEY (update_id, seq)
-);
-`
+//go:embed migrations/*.sql
+var migrationFS embed.FS
 
-func Open(path string) (*Store, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)", path)
-	db, err := sql.Open("sqlite", dsn)
+// migrationLock is the Postgres advisory lock key that serialises migrations when several app
+// servers start at once.
+const migrationLock = 0x5354455752440001
+
+// Open connects to Postgres at dsn and applies any pending schema migrations.
+func Open(ctx context.Context, dsn string) (*Store, error) {
+	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		return nil, err
 	}
-	// One writer at a time keeps SQLite simple and makes our read-modify-write transactions safe.
-	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema); err != nil {
+	db.SetMaxOpenConns(20)
+	db.SetConnMaxIdleTime(5 * time.Minute)
+	pingCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := db.PingContext(pingCtx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("connecting to Postgres: %w", err)
+	}
+	s := &Store{db: db}
+	if err := s.migrate(ctx); err != nil {
+		db.Close()
 		return nil, fmt.Errorf("migrating schema: %w", err)
 	}
-	return &Store{db: db}, nil
+	return s, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// Ping checks that the database is reachable (used by readiness checks).
+func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
+
+// migrate applies embedded migrations/NNNN_name.sql files that haven't run yet, in order, each in
+// its own transaction.
+func (s *Store) migrate(ctx context.Context) error {
+	files, err := fs.Glob(migrationFS, "migrations/*.sql")
+	if err != nil {
+		return err
+	}
+	sort.Strings(files)
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, migrationLock); err != nil {
+		return err
+	}
+	defer conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, migrationLock) //nolint:errcheck
+
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+		version INTEGER PRIMARY KEY, applied BIGINT NOT NULL)`); err != nil {
+		return err
+	}
+	for _, f := range files {
+		base := strings.TrimPrefix(f, "migrations/")
+		n, err := strconv.Atoi(strings.SplitN(base, "_", 2)[0])
+		if err != nil {
+			return fmt.Errorf("migration %s: name must start with a number", base)
+		}
+		var done bool
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=$1)`, n).
+			Scan(&done); err != nil {
+			return err
+		}
+		if done {
+			continue
+		}
+		body, err := migrationFS.ReadFile(f)
+		if err != nil {
+			return err
+		}
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, string(body)); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("migration %s: %w", base, err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied) VALUES($1,$2)`,
+			n, time.Now().Unix()); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func NewID() string {
 	b := make([]byte, 16)
@@ -116,6 +146,11 @@ func randomToken(prefix string) string {
 	return prefix + hex.EncodeToString(b)
 }
 
+func isUniqueViolation(err error) bool {
+	var pe *pgconn.PgError
+	return errors.As(err, &pe) && pe.Code == "23505"
+}
+
 // ---- tokens ----
 
 // CreateToken stores a new access token for user and returns its plaintext (shown once).
@@ -127,7 +162,7 @@ func (s *Store) CreateToken(ctx context.Context, user, name string) (string, err
 // AddToken stores a caller-supplied token (used to seed a known token for tests/bootstrap).
 func (s *Store) AddToken(ctx context.Context, user, name, tok string) error {
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO tokens(hash, user_login, name, created) VALUES(?,?,?,?)
+		`INSERT INTO tokens(hash, user_login, name, created) VALUES($1,$2,$3,$4)
 		 ON CONFLICT(hash) DO UPDATE SET user_login=excluded.user_login, name=excluded.name`,
 		HashToken(tok), user, name, time.Now().Unix())
 	return err
@@ -142,12 +177,12 @@ func (s *Store) CountTokens(ctx context.Context) (int, error) {
 // LookupToken returns the user login and token name for a plaintext token.
 func (s *Store) LookupToken(ctx context.Context, tok string) (user, name string, err error) {
 	h := HashToken(tok)
-	err = s.db.QueryRowContext(ctx, `SELECT user_login, name FROM tokens WHERE hash=?`, h).Scan(&user, &name)
+	err = s.db.QueryRowContext(ctx, `SELECT user_login, name FROM tokens WHERE hash=$1`, h).Scan(&user, &name)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", ErrNotFound
 	}
 	if err == nil {
-		_, _ = s.db.ExecContext(ctx, `UPDATE tokens SET last_used=? WHERE hash=?`, time.Now().Unix(), h)
+		_, _ = s.db.ExecContext(ctx, `UPDATE tokens SET last_used=$1 WHERE hash=$2`, time.Now().Unix(), h)
 	}
 	return user, name, err
 }
@@ -167,9 +202,11 @@ type Stack struct {
 
 const stackCols = `id, org, project, name, tags, version, active_update, dek`
 
-func scanStack(row interface{ Scan(...any) error }) (*Stack, error) {
+type scanner interface{ Scan(...any) error }
+
+func scanStack(row scanner) (*Stack, error) {
 	var st Stack
-	var tags string
+	var tags []byte
 	if err := row.Scan(&st.ID, &st.Org, &st.Project, &st.Name, &tags, &st.Version, &st.ActiveUpdate, &st.DEK); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -177,32 +214,40 @@ func scanStack(row interface{ Scan(...any) error }) (*Stack, error) {
 		return nil, err
 	}
 	st.Tags = map[string]string{}
-	_ = json.Unmarshal([]byte(tags), &st.Tags)
+	_ = json.Unmarshal(tags, &st.Tags)
 	return &st, nil
+}
+
+func tagsJSON(tags map[string]string) string {
+	if tags == nil {
+		tags = map[string]string{}
+	}
+	b, _ := json.Marshal(tags)
+	return string(b)
 }
 
 func (s *Store) GetStack(ctx context.Context, org, project, name string) (*Stack, error) {
 	return scanStack(s.db.QueryRowContext(ctx,
-		`SELECT `+stackCols+` FROM stacks WHERE org=? AND project=? AND name=?`, org, project, name))
+		`SELECT `+stackCols+` FROM stacks WHERE org=$1 AND project=$2 AND name=$3`, org, project, name))
 }
 
 func (s *Store) ProjectExists(ctx context.Context, org, project string) (bool, error) {
-	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM stacks WHERE org=? AND project=?`, org, project).Scan(&n)
-	return n > 0, err
+	var ok bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM stacks WHERE org=$1 AND project=$2)`,
+		org, project).Scan(&ok)
+	return ok, err
 }
 
 // CreateStack inserts a stack. If initialState is non-nil it becomes checkpoint version 1.
 func (s *Store) CreateStack(ctx context.Context, st *Stack, initialState []byte) error {
-	tags, _ := json.Marshal(st.Tags)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	_, err = tx.ExecContext(ctx,
-		`INSERT INTO stacks(id, org, project, name, tags, version, dek, created) VALUES(?,?,?,?,?,?,?,?)`,
-		st.ID, st.Org, st.Project, st.Name, string(tags), st.Version, st.DEK, time.Now().Unix())
+		`INSERT INTO stacks(id, org, project, name, tags, version, dek, created) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+		st.ID, st.Org, st.Project, st.Name, tagsJSON(st.Tags), st.Version, st.DEK, time.Now().Unix())
 	if err != nil {
 		if isUniqueViolation(err) {
 			return ErrConflict
@@ -210,7 +255,7 @@ func (s *Store) CreateStack(ctx context.Context, st *Stack, initialState []byte)
 		return err
 	}
 	if initialState != nil {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO checkpoints(stack_id, version, deployment) VALUES(?,?,?)`,
+		if _, err := tx.ExecContext(ctx, `INSERT INTO checkpoints(stack_id, version, deployment) VALUES($1,$2,$3)`,
 			st.ID, st.Version, initialState); err != nil {
 			return err
 		}
@@ -219,7 +264,7 @@ func (s *Store) CreateStack(ctx context.Context, st *Stack, initialState []byte)
 }
 
 func (s *Store) DeleteStack(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM stacks WHERE id=?`, id)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM stacks WHERE id=$1`, id)
 	return err
 }
 
@@ -233,13 +278,13 @@ func (s *Store) RenameStack(ctx context.Context, id, newProject, newName string,
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `UPDATE stacks SET project=?, name=? WHERE id=?`, newProject, newName, id); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE stacks SET project=$1, name=$2 WHERE id=$3`, newProject, newName, id); err != nil {
 		if isUniqueViolation(err) {
 			return ErrConflict
 		}
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT version, deployment FROM checkpoints WHERE stack_id=?`, id)
+	rows, err := tx.QueryContext(ctx, `SELECT version, deployment FROM checkpoints WHERE stack_id=$1`, id)
 	if err != nil {
 		return err
 	}
@@ -262,7 +307,7 @@ func (s *Store) RenameStack(ctx context.Context, id, newProject, newName string,
 		if err != nil {
 			return fmt.Errorf("rewriting checkpoint v%d: %w", c.v, err)
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE checkpoints SET deployment=? WHERE stack_id=? AND version=?`,
+		if _, err := tx.ExecContext(ctx, `UPDATE checkpoints SET deployment=$1 WHERE stack_id=$2 AND version=$3`,
 			nb, id, c.v); err != nil {
 			return err
 		}
@@ -271,11 +316,7 @@ func (s *Store) RenameStack(ctx context.Context, id, newProject, newName string,
 }
 
 func (s *Store) SetTags(ctx context.Context, id string, tags map[string]string) error {
-	if tags == nil {
-		tags = map[string]string{}
-	}
-	b, _ := json.Marshal(tags)
-	_, err := s.db.ExecContext(ctx, `UPDATE stacks SET tags=? WHERE id=?`, string(b), id)
+	_, err := s.db.ExecContext(ctx, `UPDATE stacks SET tags=$1 WHERE id=$2`, tagsJSON(tags), id)
 	return err
 }
 
@@ -291,7 +332,7 @@ type StackListItem struct {
 	Stack
 	LastUpdate    *int64
 	ResourceCount *int
-	LastKind      string // kind of the most recent non-preview update, if any
+	LastKind      string // kind of the most recent non-preview operation, if any
 	LastStatus    string // its status
 }
 
@@ -303,21 +344,19 @@ func (s *Store) ListStacks(ctx context.Context, f StackListFilter) ([]StackListI
 		          ORDER BY u.version DESC LIMIT 1),
 		       COALESCE((SELECT kind || ':' || status FROM updates u WHERE u.stack_id=s.id AND u.kind<>'preview'
 		          AND u.status<>'not started' ORDER BY u.version DESC, u.created DESC LIMIT 1), '')
-		FROM stacks s ORDER BY s.org, s.project, s.name`)
+		FROM stacks s
+		WHERE s.org = ANY($1) AND ($2 = '' OR s.org = $2) AND ($3 = '' OR s.project = $3)
+		  AND ($4 = '' OR (s.tags ? $4 AND ($5 = '' OR s.tags->>$4 = $5)))
+		ORDER BY s.org, s.project, s.name`, f.Orgs, f.Org, f.Project, f.TagName, f.TagValue)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	allowed := map[string]bool{}
-	for _, o := range f.Orgs {
-		allowed[o] = true
-	}
 	var out []StackListItem
 	for rows.Next() {
 		var it StackListItem
-		var tags string
-		var last sql.NullInt64
-		var count sql.NullInt64
+		var tags []byte
+		var last, count sql.NullInt64
 		var lastOp string
 		if err := rows.Scan(&it.ID, &it.Org, &it.Project, &it.Name, &tags, &it.Version, &it.ActiveUpdate, &it.DEK,
 			&last, &count, &lastOp); err != nil {
@@ -325,16 +364,7 @@ func (s *Store) ListStacks(ctx context.Context, f StackListFilter) ([]StackListI
 		}
 		it.LastKind, it.LastStatus, _ = strings.Cut(lastOp, ":")
 		it.Tags = map[string]string{}
-		_ = json.Unmarshal([]byte(tags), &it.Tags)
-		if !allowed[it.Org] || (f.Org != "" && it.Org != f.Org) || (f.Project != "" && it.Project != f.Project) {
-			continue
-		}
-		if f.TagName != "" {
-			v, ok := it.Tags[f.TagName]
-			if !ok || (f.TagValue != "" && v != f.TagValue) {
-				continue
-			}
-		}
+		_ = json.Unmarshal(tags, &it.Tags)
 		if last.Valid {
 			v := last.Int64
 			it.LastUpdate = &v
@@ -354,20 +384,18 @@ func (s *Store) ListStacks(ctx context.Context, f StackListFilter) ([]StackListI
 func (s *Store) LatestCheckpoint(ctx context.Context, stackID string, maxVersion int) ([]byte, int, error) {
 	var b []byte
 	var v int
-	q := `SELECT deployment, version FROM checkpoints WHERE stack_id=? ORDER BY version DESC LIMIT 1`
-	args := []any{stackID}
-	if maxVersion >= 0 {
-		q = `SELECT deployment, version FROM checkpoints WHERE stack_id=? AND version<=? ORDER BY version DESC LIMIT 1`
-		args = append(args, maxVersion)
+	if maxVersion < 0 {
+		maxVersion = 1<<31 - 1
 	}
-	err := s.db.QueryRowContext(ctx, q, args...).Scan(&b, &v)
+	err := s.db.QueryRowContext(ctx, `SELECT deployment, version FROM checkpoints
+		WHERE stack_id=$1 AND version<=$2 ORDER BY version DESC LIMIT 1`, stackID, maxVersion).Scan(&b, &v)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, 0, ErrNotFound
 	}
 	return b, v, err
 }
 
-// ---- updates ----
+// ---- operations ("updates" in the CLI's API) ----
 
 type Update struct {
 	ID              string
@@ -388,9 +416,9 @@ type Update struct {
 const updateCols = `id, stack_id, kind, status, version, created, start_time, end_time, program, lease_hash,
 	lease_expires, resource_changes, resource_count`
 
-func scanUpdate(row interface{ Scan(...any) error }) (*Update, error) {
+func scanUpdate(row scanner) (*Update, error) {
 	var u Update
-	var program, changes string
+	var program, changes []byte
 	if err := row.Scan(&u.ID, &u.StackID, &u.Kind, &u.Status, &u.Version, &u.Created, &u.StartTime, &u.EndTime,
 		&program, &u.LeaseHash, &u.LeaseExpires, &changes, &u.ResourceCount); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -399,32 +427,37 @@ func scanUpdate(row interface{ Scan(...any) error }) (*Update, error) {
 		return nil, err
 	}
 	u.Program = json.RawMessage(program)
-	if changes != "" {
+	if len(changes) > 0 {
 		u.ResourceChanges = json.RawMessage(changes)
 	}
 	return &u, nil
 }
 
 func (s *Store) CreateUpdate(ctx context.Context, u *Update) error {
+	program := string(u.Program)
+	if program == "" {
+		program = "{}"
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO updates(id, stack_id, kind, status, created, program) VALUES(?,?,?,?,?,?)`,
-		u.ID, u.StackID, u.Kind, u.Status, time.Now().Unix(), string(u.Program))
+		`INSERT INTO updates(id, stack_id, kind, status, created, program) VALUES($1,$2,$3,$4,$5,$6)`,
+		u.ID, u.StackID, u.Kind, u.Status, time.Now().Unix(), program)
 	return err
 }
 
 func (s *Store) GetUpdate(ctx context.Context, stackID, id string) (*Update, error) {
 	return scanUpdate(s.db.QueryRowContext(ctx,
-		`SELECT `+updateCols+` FROM updates WHERE stack_id=? AND id=?`, stackID, id))
+		`SELECT `+updateCols+` FROM updates WHERE stack_id=$1 AND id=$2`, stackID, id))
 }
 
-// History lists completed/running non-preview updates, newest first.
+// History lists started non-preview operations, newest first. limit<=0 means no limit.
 func (s *Store) History(ctx context.Context, stackID string, limit, offset int) ([]*Update, error) {
-	if limit <= 0 {
-		limit = -1
+	var lim any
+	if limit > 0 {
+		lim = limit
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT `+updateCols+` FROM updates
-		WHERE stack_id=? AND kind<>'preview' AND status<>'not started'
-		ORDER BY version DESC, created DESC LIMIT ? OFFSET ?`, stackID, limit, offset)
+		WHERE stack_id=$1 AND kind<>'preview' AND status<>'not started'
+		ORDER BY version DESC, created DESC LIMIT $2 OFFSET $3`, stackID, lim, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -442,13 +475,38 @@ func (s *Store) History(ctx context.Context, stackID string, limit, offset int) 
 
 func (s *Store) UpdateByVersion(ctx context.Context, stackID string, version int) (*Update, error) {
 	return scanUpdate(s.db.QueryRowContext(ctx, `SELECT `+updateCols+` FROM updates
-		WHERE stack_id=? AND version=? AND kind<>'preview' AND status<>'not started'
+		WHERE stack_id=$1 AND version=$2 AND kind<>'preview' AND status<>'not started'
 		ORDER BY created DESC LIMIT 1`, stackID, version))
 }
 
-// StartUpdate takes the stack lock for update u and issues a lease token. Previews don't bump the
-// version, but they still take the lock (as Pulumi Cloud does) so they see a consistent state.
-// An existing lock is honoured until its lease expires.
+// lockStack reads a stack inside tx and holds its row lock until the transaction ends. Every
+// change to a stack's lease or version goes through this, which is what makes locking safe when
+// several app servers share the database.
+func lockStack(ctx context.Context, tx *sql.Tx, stackID string) (*Stack, error) {
+	return scanStack(tx.QueryRowContext(ctx, `SELECT `+stackCols+` FROM stacks WHERE id=$1 FOR UPDATE`, stackID))
+}
+
+// leaseHeld reports whether another operation holds a live lease on st.
+func leaseHeld(ctx context.Context, tx *sql.Tx, st *Stack, now int64) (bool, error) {
+	if st.ActiveUpdate == "" {
+		return false, nil
+	}
+	var exp int64
+	var status string
+	err := tx.QueryRowContext(ctx, `SELECT lease_expires, status FROM updates WHERE id=$1`, st.ActiveUpdate).
+		Scan(&exp, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return status == "running" && exp > now, nil
+}
+
+// StartUpdate takes the stack's lease for an operation and issues a lease token. Previews don't
+// bump the version, but they still take the lease (as Pulumi Cloud does) so they see a
+// consistent state. An existing lease is honoured until it expires.
 func (s *Store) StartUpdate(ctx context.Context, stackID, updateID string, tags map[string]string,
 	lease time.Duration,
 ) (version int, token string, expires int64, err error) {
@@ -458,11 +516,11 @@ func (s *Store) StartUpdate(ctx context.Context, stackID, updateID string, tags 
 	}
 	defer tx.Rollback()
 
-	st, err := scanStack(tx.QueryRowContext(ctx, `SELECT `+stackCols+` FROM stacks WHERE id=?`, stackID))
+	st, err := lockStack(ctx, tx, stackID)
 	if err != nil {
 		return 0, "", 0, err
 	}
-	u, err := scanUpdate(tx.QueryRowContext(ctx, `SELECT `+updateCols+` FROM updates WHERE id=? AND stack_id=?`,
+	u, err := scanUpdate(tx.QueryRowContext(ctx, `SELECT `+updateCols+` FROM updates WHERE id=$1 AND stack_id=$2`,
 		updateID, stackID))
 	if err != nil {
 		return 0, "", 0, err
@@ -472,17 +530,17 @@ func (s *Store) StartUpdate(ctx context.Context, stackID, updateID string, tags 
 	}
 	now := time.Now()
 	if st.ActiveUpdate != "" && st.ActiveUpdate != updateID {
-		var leaseExp int64
-		var status string
-		e := tx.QueryRowContext(ctx, `SELECT lease_expires, status FROM updates WHERE id=?`, st.ActiveUpdate).
-			Scan(&leaseExp, &status)
-		if e == nil && status == "running" && leaseExp > now.Unix() {
+		held, err := leaseHeld(ctx, tx, st, now.Unix())
+		if err != nil {
+			return 0, "", 0, err
+		}
+		if held {
 			return 0, "", 0, fmt.Errorf("%w: another update is currently in progress", ErrConflict)
 		}
-		// Stale lock: the previous holder's lease ran out.
-		if _, e := tx.ExecContext(ctx, `UPDATE updates SET status='failed', end_time=? WHERE id=? AND status='running'`,
-			now.Unix(), st.ActiveUpdate); e != nil {
-			return 0, "", 0, e
+		// Stale lease: the previous holder stopped renewing it.
+		if _, err := tx.ExecContext(ctx, `UPDATE updates SET status='failed', end_time=$1, lease_hash=''
+			WHERE id=$2 AND status='running'`, now.Unix(), st.ActiveUpdate); err != nil {
+			return 0, "", 0, err
 		}
 	}
 
@@ -492,28 +550,27 @@ func (s *Store) StartUpdate(ctx context.Context, stackID, updateID string, tags 
 	}
 	token = randomToken("lease-")
 	expires = now.Add(lease).Unix()
-	if _, err := tx.ExecContext(ctx, `UPDATE updates SET status='running', version=?, start_time=?, lease_hash=?,
-		lease_expires=? WHERE id=?`, version, now.Unix(), HashToken(token), expires, updateID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE updates SET status='running', version=$1, start_time=$2, lease_hash=$3,
+		lease_expires=$4 WHERE id=$5`, version, now.Unix(), HashToken(token), expires, updateID); err != nil {
 		return 0, "", 0, err
 	}
-	setTags := ""
-	args := []any{updateID}
 	if tags != nil {
-		b, _ := json.Marshal(tags)
-		setTags = ", tags=?"
-		args = []any{updateID, string(b)}
+		_, err = tx.ExecContext(ctx, `UPDATE stacks SET active_update=$1, tags=$2 WHERE id=$3`,
+			updateID, tagsJSON(tags), stackID)
+	} else {
+		_, err = tx.ExecContext(ctx, `UPDATE stacks SET active_update=$1 WHERE id=$2`, updateID, stackID)
 	}
-	args = append(args, stackID)
-	if _, err := tx.ExecContext(ctx, `UPDATE stacks SET active_update=?`+setTags+` WHERE id=?`, args...); err != nil {
+	if err != nil {
 		return 0, "", 0, err
 	}
 	return version, token, expires, tx.Commit()
 }
 
-// RenewLease extends the update's lease; the token stays the same.
+// RenewLease extends the operation's lease; the token stays the same.
 func (s *Store) RenewLease(ctx context.Context, updateID string, d time.Duration) (int64, error) {
 	exp := time.Now().Add(d).Unix()
-	res, err := s.db.ExecContext(ctx, `UPDATE updates SET lease_expires=? WHERE id=? AND status='running'`, exp, updateID)
+	res, err := s.db.ExecContext(ctx, `UPDATE updates SET lease_expires=$1
+		WHERE id=$2 AND status='running' AND lease_expires>$3`, exp, updateID, time.Now().Unix())
 	if err != nil {
 		return 0, err
 	}
@@ -523,58 +580,80 @@ func (s *Store) RenewLease(ctx context.Context, updateID string, d time.Duration
 	return exp, nil
 }
 
-// SaveCheckpoint stores the full deployment as the state for the update's target version.
+// SaveCheckpoint stores the full deployment as the state for the operation's target version.
 func (s *Store) SaveCheckpoint(ctx context.Context, u *Update, deployment []byte) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO checkpoints(stack_id, version, deployment) VALUES(?,?,?)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO checkpoints(stack_id, version, deployment) VALUES($1,$2,$3)
 		ON CONFLICT(stack_id, version) DO UPDATE SET deployment=excluded.deployment`, u.StackID, u.Version, deployment)
 	return err
 }
 
+// SaveEvents stores engine events. Events already stored (same sequence number, e.g. a retried
+// batch) are ignored. Each new event gets the next position for its operation, assigned under the
+// operation's row lock, so positions are gap-free and commit in order.
 func (s *Store) SaveEvents(ctx context.Context, updateID string, events []json.RawMessage, seqs []int) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	var pos int64
+	if err := tx.QueryRowContext(ctx, `SELECT event_pos FROM updates WHERE id=$1 FOR UPDATE`, updateID).
+		Scan(&pos); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
 	for i, e := range events {
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO events(update_id, seq, body) VALUES(?,?,?)`,
-			updateID, seqs[i], string(e)); err != nil {
+		res, err := tx.ExecContext(ctx, `INSERT INTO events(update_id, pos, seq, body) VALUES($1,$2,$3,$4)
+			ON CONFLICT (update_id, seq) DO NOTHING`, updateID, pos+1, seqs[i], string(e))
+		if err != nil {
 			return err
 		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			pos++
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE updates SET event_pos=$1 WHERE id=$2`, pos, updateID); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
 
 func (s *Store) SetResourceChanges(ctx context.Context, updateID string, changes json.RawMessage) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE updates SET resource_changes=? WHERE id=?`, string(changes), updateID)
+	_, err := s.db.ExecContext(ctx, `UPDATE updates SET resource_changes=$1 WHERE id=$2`, string(changes), updateID)
 	return err
 }
 
-// CompleteUpdate finishes an update: records its status, releases the stack lock and, for
-// non-preview updates, advances the stack version (failed updates still change state).
+// CompleteUpdate finishes an operation: records its status, releases the stack's lease and, for
+// non-preview operations, advances the stack version (failed operations still change state).
 func (s *Store) CompleteUpdate(ctx context.Context, u *Update, status string, resourceCount int) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `UPDATE updates SET status=?, end_time=?, lease_hash='', lease_expires=0,
-		resource_count=? WHERE id=?`, status, time.Now().Unix(), resourceCount, u.ID); err != nil {
+	if _, err := lockStack(ctx, tx, u.StackID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE updates SET status=$1, end_time=$2, lease_hash='', lease_expires=0,
+		resource_count=$3 WHERE id=$4`, status, time.Now().Unix(), resourceCount, u.ID); err != nil {
 		return err
 	}
 	if u.Kind != "preview" {
-		// Make sure the new version has a checkpoint even if the update never wrote one.
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO checkpoints(stack_id, version, deployment)
-			SELECT stack_id, ?, deployment FROM checkpoints WHERE stack_id=? AND version<? ORDER BY version DESC LIMIT 1`,
-			u.Version, u.StackID, u.Version); err != nil {
+		// Make sure the new version has a checkpoint even if the operation never wrote one.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO checkpoints(stack_id, version, deployment)
+			SELECT stack_id, $1, deployment FROM checkpoints WHERE stack_id=$2 AND version<$1
+			ORDER BY version DESC LIMIT 1
+			ON CONFLICT DO NOTHING`, u.Version, u.StackID); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE stacks SET version=MAX(version, ?) WHERE id=?`,
+		if _, err := tx.ExecContext(ctx, `UPDATE stacks SET version=GREATEST(version, $1) WHERE id=$2`,
 			u.Version, u.StackID); err != nil {
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE stacks SET active_update='' WHERE id=? AND active_update=?`,
+	if _, err := tx.ExecContext(ctx, `UPDATE stacks SET active_update='' WHERE id=$1 AND active_update=$2`,
 		u.StackID, u.ID); err != nil {
 		return err
 	}
@@ -582,67 +661,90 @@ func (s *Store) CompleteUpdate(ctx context.Context, u *Update, status string, re
 }
 
 // ImportDeployment writes a new stack version from an imported deployment and records it as a
-// completed "import" update. Fails if an update holds the lock.
+// completed "import" operation. Fails if another operation holds the lease.
 func (s *Store) ImportDeployment(ctx context.Context, stackID string, deployment []byte, resourceCount int) (string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", err
 	}
 	defer tx.Rollback()
-	st, err := scanStack(tx.QueryRowContext(ctx, `SELECT `+stackCols+` FROM stacks WHERE id=?`, stackID))
+	st, err := lockStack(ctx, tx, stackID)
 	if err != nil {
 		return "", err
 	}
 	now := time.Now().Unix()
-	if st.ActiveUpdate != "" {
-		var exp int64
-		if e := tx.QueryRowContext(ctx, `SELECT lease_expires FROM updates WHERE id=? AND status='running'`,
-			st.ActiveUpdate).Scan(&exp); e == nil && exp > now {
-			return "", fmt.Errorf("%w: another update is currently in progress", ErrConflict)
-		}
+	held, err := leaseHeld(ctx, tx, st, now)
+	if err != nil {
+		return "", err
+	}
+	if held {
+		return "", fmt.Errorf("%w: another update is currently in progress", ErrConflict)
 	}
 	id := NewID()
 	v := st.Version + 1
 	if _, err := tx.ExecContext(ctx, `INSERT INTO updates(id, stack_id, kind, status, version, created, start_time,
-		end_time, resource_count) VALUES(?,?,?,?,?,?,?,?,?)`,
+		end_time, resource_count) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
 		id, stackID, "import", "succeeded", v, now, now, now, resourceCount); err != nil {
 		return "", err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO checkpoints(stack_id, version, deployment) VALUES(?,?,?)`,
-		stackID, v, deployment); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO checkpoints(stack_id, version, deployment) VALUES($1,$2,$3)
+		ON CONFLICT(stack_id, version) DO UPDATE SET deployment=excluded.deployment`, stackID, v, deployment); err != nil {
 		return "", err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE stacks SET version=? WHERE id=?`, v, stackID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE stacks SET version=$1 WHERE id=$2`, v, stackID); err != nil {
 		return "", err
 	}
 	return id, tx.Commit()
 }
 
-// CancelUpdate marks a running update cancelled and frees the lock.
+// CancelUpdate marks a running operation cancelled and frees the lease.
 func (s *Store) CancelUpdate(ctx context.Context, u *Update) error {
 	return s.CompleteUpdate(ctx, u, "cancelled", u.ResourceCount)
 }
 
-func isUniqueViolation(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
-}
-
 // ---- events ----
 
-// Events returns an update's stored engine events in sequence order.
+// Events returns an operation's stored engine events in sequence order.
 func (s *Store) Events(ctx context.Context, updateID string) ([]json.RawMessage, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT body FROM events WHERE update_id=? ORDER BY seq`, updateID)
+	rows, err := s.db.QueryContext(ctx, `SELECT body FROM events WHERE update_id=$1 ORDER BY seq`, updateID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []json.RawMessage
 	for rows.Next() {
-		var b string
+		var b []byte
 		if err := rows.Scan(&b); err != nil {
 			return nil, err
 		}
 		out = append(out, json.RawMessage(b))
+	}
+	return out, rows.Err()
+}
+
+// StoredEvent is an engine event with its position, used to stream events live.
+type StoredEvent struct {
+	Pos  int64 // increases in storage order, even if batches arrive out of sequence order
+	Body json.RawMessage
+}
+
+// EventsSince returns an operation's events stored after position after, in storage order.
+func (s *Store) EventsSince(ctx context.Context, updateID string, after int64) ([]StoredEvent, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT pos, body FROM events WHERE update_id=$1 AND pos>$2 ORDER BY pos`, updateID, after)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []StoredEvent
+	for rows.Next() {
+		var e StoredEvent
+		var b []byte
+		if err := rows.Scan(&e.Pos, &b); err != nil {
+			return nil, err
+		}
+		e.Body = json.RawMessage(b)
+		out = append(out, e)
 	}
 	return out, rows.Err()
 }
@@ -652,14 +754,14 @@ func (s *Store) Events(ctx context.Context, updateID string) ([]json.RawMessage,
 // CreateSession starts a console session for user and returns the cookie value.
 func (s *Store) CreateSession(ctx context.Context, user string, ttl time.Duration) (string, error) {
 	id := randomToken("sess-")
-	_, err := s.db.ExecContext(ctx, `INSERT INTO sessions(hash, user_login, expires) VALUES(?,?,?)`,
+	_, err := s.db.ExecContext(ctx, `INSERT INTO sessions(hash, user_login, expires) VALUES($1,$2,$3)`,
 		HashToken(id), user, time.Now().Add(ttl).Unix())
 	return id, err
 }
 
 func (s *Store) LookupSession(ctx context.Context, id string) (string, error) {
 	var user string
-	err := s.db.QueryRowContext(ctx, `SELECT user_login FROM sessions WHERE hash=? AND expires>?`,
+	err := s.db.QueryRowContext(ctx, `SELECT user_login FROM sessions WHERE hash=$1 AND expires>$2`,
 		HashToken(id), time.Now().Unix()).Scan(&user)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrNotFound
@@ -668,33 +770,6 @@ func (s *Store) LookupSession(ctx context.Context, id string) (string, error) {
 }
 
 func (s *Store) DeleteSession(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE hash=? OR expires<=?`, HashToken(id), time.Now().Unix())
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE hash=$1 OR expires<=$2`, HashToken(id), time.Now().Unix())
 	return err
-}
-
-// StoredEvent is an engine event with its insertion position, used to stream events live.
-type StoredEvent struct {
-	Pos  int64 // SQLite rowid: increases in insertion order, even if batches arrive out of sequence order
-	Body json.RawMessage
-}
-
-// EventsSince returns an update's events inserted after position after, in insertion order.
-func (s *Store) EventsSince(ctx context.Context, updateID string, after int64) ([]StoredEvent, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT rowid, body FROM events WHERE update_id=? AND rowid>? ORDER BY rowid`, updateID, after)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []StoredEvent
-	for rows.Next() {
-		var e StoredEvent
-		var b string
-		if err := rows.Scan(&e.Pos, &b); err != nil {
-			return nil, err
-		}
-		e.Body = json.RawMessage(b)
-		out = append(out, e)
-	}
-	return out, rows.Err()
 }

@@ -11,12 +11,12 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"stewrd/internal/store"
+	"stewrd/internal/testdb"
 )
 
 const checkpoint = `{"version":3,"deployment":{"manifest":{"time":"2026-01-01T00:00:00Z","magic":"","version":""},
@@ -32,7 +32,7 @@ const checkpoint = `{"version":3,"deployment":{"manifest":{"time":"2026-01-01T00
 func setup(t *testing.T) (*httptest.Server, *store.Store) {
 	t.Helper()
 	ctx := context.Background()
-	st, err := store.Open(filepath.Join(t.TempDir(), "c.db"))
+	st, err := store.Open(context.Background(), testdb.New(t))
 	if err != nil {
 		t.Fatal(err)
 	}

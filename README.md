@@ -22,11 +22,24 @@ using your own AWS credentials.
 
 ## Run
 
+stewrd stores everything in Postgres (ADR 0004). For local development, Docker Compose runs one:
+
+```sh
+make dev     # start Postgres in Docker (host port 55432; override with STEWRD_PG_PORT)
+make run     # build and run stewrd against it on :8080, with the token local-test-token
+```
+
+Or run the binary against any Postgres yourself:
+
 ```sh
 go build -o bin/stewrd ./cmd/stewrd
+STEWRD_DATABASE_URL=postgres://user:pass@host:5432/stewrd \
 STEWRD_USER=alice STEWRD_ORGS=acme ./bin/stewrd serve -addr :8080
 # On first start, a bootstrap access token is printed to the log (once).
 ```
+
+Schema migrations run automatically at startup. Several stewrd servers can share one database;
+locking is enforced in Postgres.
 
 Then, on a client:
 
@@ -37,13 +50,15 @@ pulumi login http://localhost:8080
 pulumi stack init acme/myproject/dev
 ```
 
-Create more tokens with `./bin/stewrd token create -user bob -name laptop`.
+Create more tokens with `./bin/stewrd token create -user bob -name laptop` (with
+`STEWRD_DATABASE_URL` set).
 Tokens are stored as SHA-256 hashes.
 
 | Env / flag | Default | Meaning |
 |---|---|---|
 | `STEWRD_ADDR` / `-addr` (or `PORT`) | `:8080` | listen address |
-| `STEWRD_DATA_DIR` / `-data` | `./data` | SQLite DB (`pulumi.db`) and generated `master.key` |
+| `STEWRD_DATABASE_URL` / `-database` | — (required) | Postgres connection URL |
+| `STEWRD_DATA_DIR` / `-data` | `./data` | where the generated `master.key` file lives |
 | `STEWRD_MASTER_KEY` | (generated file) | base64 32-byte master key; takes precedence over `master.key` |
 | `STEWRD_USER` / `-user` | `admin` | login for the bootstrap token |
 | `STEWRD_BOOTSTRAP_TOKEN` | — | seed a known token instead of generating one (handy for CI) |
@@ -87,8 +102,8 @@ With that set, the CLI's "View Live" links for updates and previews, and the URL
 ## Test
 
 ```sh
-go test ./...
-PORT=8080 scripts/e2e.sh   # fresh server and isolated PULUMI_HOME, driven by the real CLI
+make test    # starts the compose Postgres; each test gets its own database
+PORT=8080 make e2e   # fresh server, throwaway database and isolated PULUMI_HOME, driven by the real CLI
 ```
 
 The e2e script covers: login/whoami, `config set --secret`, up, secret outputs, locking (409) and
@@ -126,7 +141,7 @@ It was last run green against pulumi CLI v3.274.1.
   config (`PUT …/config`), webhooks, and the registry.
 - Journaling and delta checkpoints are not supported. Batch encrypt isn't advertised either, but
   both batch endpoints are implemented, and the CLI calls `batch-decrypt` regardless.
-- SQLite with a single writer. Postgres would be the next step for HA.
+- Checkpoints are stored in Postgres; moving them to object storage is planned.
 - No TLS: put it behind a reverse proxy.
 - The API is private and unversioned on Pulumi's side, and new CLI versions may call new routes.
   Pin the CLI version and re-run `scripts/e2e.sh` when upgrading.

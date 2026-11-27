@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # End-to-end test: starts a fresh server and drives it with the real pulumi CLI.
-# Uses an isolated PULUMI_HOME, so your normal `pulumi login` is untouched.
+# Uses an isolated PULUMI_HOME, so your normal `pulumi login` is untouched, and a throwaway
+# database in the Docker Compose Postgres (start it with `make dev`).
 #
 #   PORT=8080 scripts/e2e.sh
 #
-# Needs: go, pulumi (YAML runtime is built in; the random provider is downloaded on first run).
+# Needs: go, pulumi, docker (YAML runtime is built in; the random provider is downloaded on first run).
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -21,10 +22,22 @@ step() { printf '\n== %s\n' "$*"; }
 cd "$ROOT"
 go build -o "$WORK/stewrd" ./cmd/stewrd
 
+# A throwaway database in the compose Postgres, removed again on exit.
+PG_PORT=${STEWRD_PG_PORT:-55432}
+DB="stewrd_e2e_$(date +%s)_$$"
+psql_admin() { docker compose exec -T postgres psql -q -U stewrd -d stewrd -c "$1" >/dev/null; }
+psql_admin "CREATE DATABASE $DB" || fail "could not create a database; is the compose Postgres running? (make dev)"
+cleanup() {
+  kill "${SERVER_PID:-}" 2>/dev/null || true
+  wait "${SERVER_PID:-}" 2>/dev/null || true
+  (cd "$ROOT" && psql_admin "DROP DATABASE IF EXISTS $DB WITH (FORCE)") || true
+}
+trap cleanup EXIT
+
+STEWRD_DATABASE_URL="postgres://stewrd:stewrd@127.0.0.1:$PG_PORT/$DB?sslmode=disable" \
 STEWRD_DATA_DIR=$WORK/data STEWRD_BOOTSTRAP_TOKEN=$TOKEN STEWRD_USER=tester STEWRD_ORGS=acme \
   "$WORK/stewrd" serve -addr "127.0.0.1:$PORT" >"$WORK/server.log" 2>&1 &
 SERVER_PID=$!
-trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
 for _ in $(seq 50); do curl -sf "$URL/api/capabilities" >/dev/null && break; sleep 0.1; done
 
 export PULUMI_HOME=${PULUMI_E2E_HOME:-$WORK/pulumi-home}

@@ -4,29 +4,29 @@ This walks you through starting the server, pointing the `pulumi` CLI at it, dep
 stack, and viewing that stack in the web console. The example stack only uses the `random` provider
 (random names and passwords), so **nothing real is created and you need no cloud credentials**.
 
-You need `go` and the `pulumi` CLI. The example is a Pulumi YAML program, so you don't need Node,
-Python or anything else.
+You need `go`, Docker and the `pulumi` CLI. The example is a Pulumi YAML program, so you don't need
+Node, Python or anything else.
 
 ## 1. Start the server
 
 In terminal 1, from the repo root:
 
 ```sh
-go build -o bin/stewrd ./cmd/stewrd
-
-STEWRD_DATA_DIR=./data \
-STEWRD_USER=me \
-STEWRD_ORGS=demo-org \
-STEWRD_BOOTSTRAP_TOKEN=local-test-token \
-  ./bin/stewrd serve -addr 127.0.0.1:8080
+make run
 ```
+
+This starts Postgres with Docker Compose (`make dev`), builds stewrd, and runs it on
+`127.0.0.1:8080` with these settings:
 
 - `STEWRD_USER` is your login. You also get a personal org with the same name (`me`).
 - `STEWRD_ORGS` adds a shared org, `demo-org`, which this guide uses.
 - `STEWRD_BOOTSTRAP_TOKEN` sets a known access token. If you leave it out, the server makes a random
   token on first start and prints it once in its log.
-- State, the SQLite database and the generated `master.key` go in `./data`. To start over, stop
-  the server and delete that directory.
+- State lives in the compose Postgres, and the generated `master.key` in `./data`. To start
+  over, stop the server, run `docker compose down -v` (this deletes the database) and delete
+  `./data`.
+- Port 8080 or 55432 taken? Use `make run PORT=8090 STEWRD_PG_PORT=5544`, and change the URLs
+  below to match.
 
 Leave it running. Every request the CLI makes shows up in this terminal's log.
 
@@ -130,7 +130,7 @@ pulumi logout
 rm -rf /tmp/random-demo /tmp/stewrd-home
 ```
 
-Then stop the server (Ctrl-C) and delete `./data` if you want a clean slate.
+Then stop the server (Ctrl-C). For a clean slate, run `docker compose down -v` (deletes the database) and delete `./data`.
 
 ## Watch an update live
 
@@ -155,7 +155,7 @@ running, so remember to destroy it afterwards.
 
 | Symptom | Cause / fix |
 |---|---|
-| `[401] Unauthorized` | `PULUMI_ACCESS_TOKEN` doesn't match a server token. Check the bootstrap token, or create one with `./bin/stewrd token create -user me -data ./data`. |
+| `[401] Unauthorized` | `PULUMI_ACCESS_TOKEN` doesn't match a server token. Check the bootstrap token, or create one with `STEWRD_DATABASE_URL=postgres://stewrd:stewrd@127.0.0.1:55432/stewrd?sslmode=disable ./bin/stewrd token create -user me`. |
 | `Organization 'x' not found` | The org in the stack name isn't `me` or one of the orgs in `STEWRD_ORGS`. |
 | `address already in use` | Something else is on port 8080. Use `-addr 127.0.0.1:<other port>` and change the URLs above to match. |
 | No console links in CLI output | Set `PULUMI_CONSOLE_DOMAIN=127.0.0.1:8080` (host:port, no scheme). |
