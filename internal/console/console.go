@@ -35,10 +35,7 @@ var templateFS embed.FS
 //go:embed static/*
 var staticFS embed.FS
 
-const (
-	cookieName = "stewrd_session"
-	sessionTTL = 12 * time.Hour
-)
+const cookieName = "stewrd_session"
 
 type Console struct {
 	store *store.Store
@@ -49,6 +46,7 @@ type Console struct {
 
 	shutdownOnce sync.Once
 	shutdown     chan struct{}
+	sso          *ssoClient
 }
 
 // Options tunes the console. The zero value is a sensible default.
@@ -62,6 +60,15 @@ type Options struct {
 	// Audit records an audit entry. Default: store it. The server passes its own, which also
 	// streams entries.
 	Audit func(context.Context, *store.AuditEntry)
+	// SSO, if set, enables sign-in with an OpenID Connect identity provider.
+	SSO *SSOConfig
+	// DisableTokenLogin turns off signing in to the console with an access token (with SSO).
+	DisableTokenLogin bool
+	// SessionTTL is how long a console session lasts. Default 8h.
+	SessionTTL time.Duration
+	// PublicURL is the console's external URL (e.g. https://pulumi.example.com), used for the
+	// SSO callback and to always mark cookies Secure on https. Default: derived from requests.
+	PublicURL string
 }
 
 func New(st *store.Store, org string, log *slog.Logger, opts ...Options) (*Console, error) {
@@ -73,6 +80,12 @@ func New(st *store.Store, org string, log *slog.Logger, opts ...Options) (*Conso
 	if c.opts.LiveFallbackPoll <= 0 {
 		c.opts.LiveFallbackPoll = 5 * time.Second
 	}
+	if c.opts.SessionTTL <= 0 {
+		c.opts.SessionTTL = 8 * time.Hour
+	}
+	if c.opts.SSO != nil {
+		c.sso = &ssoClient{cfg: *c.opts.SSO}
+	}
 	if c.opts.Audit == nil {
 		c.opts.Audit = func(ctx context.Context, e *store.AuditEntry) {
 			if err := st.AppendAudit(ctx, e); err != nil {
@@ -81,7 +94,7 @@ func New(st *store.Store, org string, log *slog.Logger, opts ...Options) (*Conso
 		}
 	}
 	for _, page := range []string{"login", "stacks", "overview", "resources", "updates", "update",
-		"members", "teams", "access", "tokens", "audit"} {
+		"members", "teams", "access", "tokens", "audit", "clilogin"} {
 		t, err := template.New("layout.html").Funcs(funcs).ParseFS(templateFS,
 			"templates/layout.html", "templates/partials.html", "templates/"+page+".html")
 		if err != nil {
@@ -105,6 +118,14 @@ func (c *Console) Handler() http.Handler {
 	mux.HandleFunc("GET /login", c.loginPage)
 	mux.HandleFunc("POST /login", c.login)
 	mux.HandleFunc("POST /logout", c.logout)
+	if c.sso != nil {
+		mux.HandleFunc("GET /auth/login", c.ssoLogin)
+		mux.HandleFunc("GET /auth/callback", c.ssoCallback)
+	}
+	// The pulumi CLI's browser login (works with any sign-in method).
+	mux.HandleFunc("GET /cli-login", c.auth(c.cliLoginPage))
+	mux.HandleFunc("POST /cli-login", c.auth(c.cliLogin))
+	mux.HandleFunc("GET /welcome/cli", c.auth(c.cliWelcome))
 	mux.HandleFunc("GET /{$}", c.auth(c.stacks))
 	mux.HandleFunc("GET /{org}", c.auth(c.stacks))
 	mux.HandleFunc("GET /{org}/{project}/{stack}", c.auth(c.withStack(c.overview)))
@@ -223,10 +244,33 @@ func safeNext(next string) string {
 }
 
 func (c *Console) loginPage(w http.ResponseWriter, r *http.Request) {
-	c.render(w, http.StatusOK, "login", map[string]any{"Next": safeNext(r.URL.Query().Get("next"))})
+	c.render(w, http.StatusOK, "login", c.loginData(safeNext(r.URL.Query().Get("next"))))
+}
+
+func (c *Console) loginData(next string) map[string]any {
+	return map[string]any{"Next": next, "SSO": c.sso != nil, "TokenLogin": !c.opts.DisableTokenLogin}
+}
+
+// startSession signs login in to the console.
+func (c *Console) startSession(w http.ResponseWriter, r *http.Request, login string) error {
+	sid, err := c.store.CreateSession(r.Context(), login, c.opts.SessionTTL)
+	if err != nil {
+		return err
+	}
+	secure := r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" ||
+		strings.HasPrefix(c.opts.PublicURL, "https://")
+	http.SetCookie(w, &http.Cookie{
+		Name: cookieName, Value: sid, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		Secure: secure, MaxAge: int(c.opts.SessionTTL.Seconds()),
+	})
+	return nil
 }
 
 func (c *Console) login(w http.ResponseWriter, r *http.Request) {
+	if c.opts.DisableTokenLogin {
+		http.Error(w, "signing in with a token is turned off; use single sign-on", http.StatusForbidden)
+		return
+	}
 	next := safeNext(r.FormValue("next"))
 	tok := strings.TrimSpace(r.FormValue("token"))
 	// Only personal tokens can sign in to the console; team and org tokens are for automation.
@@ -247,20 +291,17 @@ func (c *Console) login(w http.ResponseWriter, r *http.Request) {
 	}
 	if tok == "" || err != nil {
 		c.record(r, &store.AuditEntry{ActorKind: "anonymous", Action: "console.sign-in", Result: "failed"})
-		c.render(w, http.StatusUnauthorized, "login", map[string]any{"Next": next, "Error": "That access token isn't valid."})
+		data := c.loginData(next)
+		data["Error"] = "That access token isn't valid."
+		c.render(w, http.StatusUnauthorized, "login", data)
 		return
 	}
-	sid, err := c.store.CreateSession(r.Context(), login, sessionTTL)
-	if err != nil {
+	if err := c.startSession(w, r, login); err != nil {
 		c.serverError(w, err)
 		return
 	}
 	c.record(r, &store.AuditEntry{ActorKind: "user", Actor: login, TokenID: t.ID, Action: "console.sign-in",
 		Result: "ok"})
-	http.SetCookie(w, &http.Cookie{
-		Name: cookieName, Value: sid, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode,
-		Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https", MaxAge: int(sessionTTL.Seconds()),
-	})
 	http.Redirect(w, r, next, http.StatusSeeOther)
 }
 

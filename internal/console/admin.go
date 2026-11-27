@@ -64,6 +64,15 @@ func (c *Console) addMember(w http.ResponseWriter, r *http.Request, v viewer) {
 
 func (c *Console) updateMember(w http.ResponseWriter, r *http.Request, v viewer) {
 	login := r.PathValue("login")
+	if r.FormValue("sessions") == "end" {
+		if err := c.store.DeleteUserSessions(r.Context(), login); err != nil {
+			c.serverError(w, err)
+			return
+		}
+		c.audit(r, v, "member.sessions-end", login, nil)
+		back(w, r, "/settings/members", "Signed "+login+" out of the console everywhere.")
+		return
+	}
 	if roleVal := r.FormValue("role"); roleVal != "" {
 		role, err := access.ParseRole(roleVal)
 		if err != nil {

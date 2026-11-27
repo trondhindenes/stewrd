@@ -110,9 +110,16 @@ func (s *Store) SetUserRole(ctx context.Context, login string, role access.Role)
 	return s.updateOne(ctx, `UPDATE users SET role=$1 WHERE login=$2`, string(role), login)
 }
 
-// SetUserDisabled disables or re-enables a user. A disabled user can't sign in or use any token.
+// SetUserDisabled disables or re-enables a user. A disabled user can't sign in or use any token,
+// and disabling ends their console sessions.
 func (s *Store) SetUserDisabled(ctx context.Context, login string, disabled bool) error {
-	return s.updateOne(ctx, `UPDATE users SET disabled=$1 WHERE login=$2`, disabled, login)
+	if err := s.updateOne(ctx, `UPDATE users SET disabled=$1 WHERE login=$2`, disabled, login); err != nil {
+		return err
+	}
+	if disabled {
+		return s.DeleteUserSessions(ctx, login)
+	}
+	return nil
 }
 
 func (s *Store) updateOne(ctx context.Context, q string, args ...any) error {

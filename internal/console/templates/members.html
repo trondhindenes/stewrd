@@ -37,6 +37,9 @@
           {{else}}<span class="badge ok">active</span>
           <input type="hidden" name="disabled" value="true"><button type="submit" class="small secondary">Disable</button>{{end}}
         </form>
+        <form method="post" action="/settings/members/{{.Login}}" class="inline">
+          <input type="hidden" name="sessions" value="end"><button type="submit" class="small secondary" title="Sign out of the console everywhere">End sessions</button>
+        </form>
       </td>
     </tr>
     {{end}}

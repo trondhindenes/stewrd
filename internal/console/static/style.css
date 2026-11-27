@@ -271,3 +271,6 @@ ul.members { list-style: none; padding: 0; margin: 0 0 12px; display: flex; flex
 .newtoken { border-color: var(--ok); }
 .secretvalue { background: var(--surface-2); padding: 10px 12px; border-radius: 6px; font-size: 14px; user-select: all; word-break: break-all; }
 .audit td.details { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+a.button { display: block; text-align: center; font-weight: 600; background: var(--accent); color: var(--surface); border-radius: 6px; padding: 9px; margin-top: 16px; }
+a.button:hover { text-decoration: none; filter: brightness(1.05); }
+.login .divider { text-align: center; margin: 18px 0 4px; }

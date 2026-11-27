@@ -116,6 +116,11 @@ func serve(args []string) error {
 		"how long other operations' step-by-step events are kept (0 = forever)")
 	auditRetention := fs.String("audit-retention", env("STEWRD_AUDIT_RETENTION", "0"),
 		"how long audit log entries are kept (e.g. 400d; 0 = forever)")
+	publicURL := fs.String("public-url", env("STEWRD_PUBLIC_URL", ""),
+		"the console's external URL, e.g. https://pulumi.example.com (SSO callback, secure cookies)")
+	sessionTTL := fs.Duration("session-ttl", envDuration("STEWRD_SESSION_TTL", 8*time.Hour), "console session lifetime")
+	tokenLogin := fs.Bool("console-token-login", env("STEWRD_CONSOLE_TOKEN_LOGIN", "true") != "false",
+		"allow signing in to the console with an access token (turn off when SSO is set up)")
 	auditStdout := fs.Bool("audit-stdout", os.Getenv("STEWRD_AUDIT_STDOUT") == "true",
 		"also write every audit entry to stdout as a JSON line (for a log collector or SIEM)")
 	_ = fs.Parse(args)
@@ -185,7 +190,13 @@ func serve(args []string) error {
 	var consoleHandler http.Handler
 	var con *console.Console
 	if !*noConsole {
-		copts := console.Options{Audit: srv.WriteAudit}
+		copts := console.Options{Audit: srv.WriteAudit, SessionTTL: *sessionTTL, PublicURL: *publicURL,
+			DisableTokenLogin: !*tokenLogin, SSO: ssoFromEnv()}
+		if copts.SSO != nil {
+			log.Info("single sign-on enabled", "issuer", copts.SSO.Issuer)
+		} else if copts.DisableTokenLogin {
+			return errors.New("STEWRD_CONSOLE_TOKEN_LOGIN=false needs single sign-on (STEWRD_OIDC_ISSUER)")
+		}
 		if kr.IsLocal() {
 			copts.Warning = "The master key protecting every secret is stored in a local file on the server. " +
 				"Back it up, or move it to a key service (see the README)."
@@ -401,5 +412,24 @@ func auditCLI(st *store.Store, action, target, result string, details map[string
 		Result: result, Details: details}
 	if err := st.AppendAudit(context.Background(), e); err != nil {
 		fmt.Fprintln(os.Stderr, "warning: could not record audit entry:", err)
+	}
+}
+
+// ssoFromEnv reads the OIDC settings; nil if STEWRD_OIDC_ISSUER isn't set.
+func ssoFromEnv() *console.SSOConfig {
+	issuer := os.Getenv("STEWRD_OIDC_ISSUER")
+	if issuer == "" {
+		return nil
+	}
+	return &console.SSOConfig{
+		Issuer:       issuer,
+		ClientID:     os.Getenv("STEWRD_OIDC_CLIENT_ID"),
+		ClientSecret: os.Getenv("STEWRD_OIDC_CLIENT_SECRET"),
+		Scopes:       strings.Fields(strings.ReplaceAll(os.Getenv("STEWRD_OIDC_SCOPES"), ",", " ")),
+		LoginClaim:   os.Getenv("STEWRD_OIDC_LOGIN_CLAIM"),
+		GroupsClaim:  os.Getenv("STEWRD_OIDC_GROUPS_CLAIM"),
+		GroupPrefix:  os.Getenv("STEWRD_OIDC_GROUP_PREFIX"),
+		AdminGroup:   os.Getenv("STEWRD_OIDC_ADMIN_GROUP"),
+		KeepTeams:    os.Getenv("STEWRD_OIDC_KEEP_TEAMS") == "true",
 	}
 }

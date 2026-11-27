@@ -33,6 +33,17 @@ services:
     volumes:
       - gcs:/storage
 
+  # Optional local identity provider for single sign-on: `docker compose --profile sso up -d`.
+  # Then run stewrd with STEWRD_OIDC_ISSUER=http://127.0.0.1:5556/dex (see the README).
+  dex:
+    profiles: ["sso"]
+    image: ghcr.io/dexidp/dex:v2.41.1
+    command: ["dex", "serve", "/etc/dex/config.yml"]
+    ports:
+      - "127.0.0.1:5556:5556"
+    volumes:
+      - ./dev/dex.yml:/etc/dex/config.yml:ro
+
 volumes:
   postgres:
   gcs:

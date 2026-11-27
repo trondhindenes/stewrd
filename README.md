@@ -77,6 +77,15 @@ Tokens are stored as SHA-256 hashes.
 | `STEWRD_KEEP_VERSIONS` / `-keep-versions` | `0` (all) | keep checkpoints for this many newest versions per stack |
 | `STEWRD_AUDIT_STDOUT` / `-audit-stdout` | `false` | also write every audit entry to stdout as a JSON line |
 | `STEWRD_AUDIT_RETENTION` / `-audit-retention` | `0` (forever) | how long audit log entries are kept, e.g. `400d` |
+| `STEWRD_PUBLIC_URL` / `-public-url` | (from requests) | the console's external URL, e.g. `https://pulumi.example.com` |
+| `STEWRD_SESSION_TTL` / `-session-ttl` | `8h` | console session lifetime |
+| `STEWRD_CONSOLE_TOKEN_LOGIN` | `true` | `false` allows only single sign-on in the console |
+| `STEWRD_OIDC_ISSUER`, `_CLIENT_ID`, `_CLIENT_SECRET` | — | single sign-on with an OpenID Connect provider (see below) |
+| `STEWRD_OIDC_SCOPES` | `openid email profile` | add `groups` if your provider needs it for the groups claim |
+| `STEWRD_OIDC_LOGIN_CLAIM` / `_GROUPS_CLAIM` | `preferred_username` (then `email`) / `groups` | which claims give the login and groups |
+| `STEWRD_OIDC_GROUP_PREFIX` | — | only groups with this prefix become teams (prefix removed) |
+| `STEWRD_OIDC_ADMIN_GROUP` | — | members of this group are org admins, everyone else members |
+| `STEWRD_OIDC_KEEP_TEAMS` | `false` | `true`: don't create teams for groups; ignore groups without a team |
 | `STEWRD_DRAIN_DELAY` / `-drain-delay` | `5s` | on SIGTERM, how long `/readyz` fails before the server stops accepting connections |
 | `STEWRD_PREVIEW_EVENT_RETENTION` / `-preview-event-retention` | `30d` | how long previews' step-by-step timelines are kept (`0` = forever) |
 | `STEWRD_UPDATE_EVENT_RETENTION` / `-update-event-retention` | `0` (forever) | the same for updates, refreshes, destroys and imports |
@@ -167,6 +176,42 @@ to a stack on its **Access** tab, which the stack's own admins can use too. From
 `stewrd users set -login alice -role admin` creates or promotes a user, e.g. if no admin can sign
 in, and `stewrd token create -user bob` creates a member with a token.
 
+## Single sign-on
+
+With `STEWRD_OIDC_ISSUER`, `STEWRD_OIDC_CLIENT_ID` and `STEWRD_OIDC_CLIENT_SECRET`, people sign in to
+the console with your identity provider (Google, Entra ID, Okta, Keycloak, Dex, … — anything that
+speaks OpenID Connect). Register `https://<your stewrd>/auth/callback` as the redirect URI, and set
+`STEWRD_PUBLIC_URL` if stewrd sits behind a proxy.
+
+- **Users:** created on their first sign-in, with name and email from the provider.
+- **Teams:** at every sign-in, the user's groups (the `groups` claim) set their SSO-managed team
+  memberships. Missing teams are created, unless `STEWRD_OIDC_KEEP_TEAMS=true`. Memberships an
+  admin set by hand are left alone. `STEWRD_OIDC_GROUP_PREFIX` keeps unrelated groups out.
+- **Role:** with `STEWRD_OIDC_ADMIN_GROUP`, the role follows that group too.
+- **When changes apply:** at the next sign-in. Console sessions last `STEWRD_SESSION_TTL` (8 hours
+  by default), and admins can end a user's sessions from **Settings → Members**. Disabling a user
+  ends their sessions and stops their tokens immediately. Instant deprovisioning from the provider
+  (SCIM) is planned.
+- **Token sign-in:** `STEWRD_CONSOLE_TOKEN_LOGIN=false` turns off signing in to the console with an
+  access token.
+
+**`pulumi login` through the browser:** run `pulumi login https://<your stewrd>` without a token and
+press Enter at the prompt. The CLI opens the console's `/cli-login` page. After you sign in (any
+method) and click **Authorize**, a personal token is created for the CLI and handed to it. The CLI
+must be able to work out the console's address:
+
+- either set `PULUMI_CONSOLE_DOMAIN=<host[:port]>` on the client,
+- or serve stewrd as both `api.<domain>` (log in to that) and `app.<domain>`; the CLI maps `api.`
+  to `app.` itself.
+
+**Trying SSO locally:** `docker compose --profile sso up -d` starts Dex, which signs everyone in as a
+test user. Then run stewrd on port 8080 with:
+
+```sh
+STEWRD_OIDC_ISSUER=http://127.0.0.1:5556/dex STEWRD_OIDC_CLIENT_ID=stewrd \
+STEWRD_OIDC_CLIENT_SECRET=stewrd-dev-secret STEWRD_OIDC_SCOPES="openid email profile groups" make run
+```
+
 ## Audit log
 
 Every change and every decryption is recorded: who (user, team or org token, or the operator for
@@ -254,7 +299,7 @@ It was last run green against pulumi CLI v3.274.1.
 
 ## Not implemented (prototype limits)
 
-- Single sign-on (tokens only, for now).
+- SCIM provisioning (SSO changes apply at the next sign-in).
 - `pulumi logs`, Deployments, ESC environments, policy packs, service-backed stack
   config (`PUT …/config`), webhooks, and the registry.
 - Journaling and delta checkpoints are not supported. Batch encrypt isn't advertised either, but
