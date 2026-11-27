@@ -17,7 +17,9 @@ Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/ag
 `docs/` describes how the code behaves, so a change to the code updates the
 docs it touches in the same PR, not later. Check at least:
 
-- `README.md`: the configuration table (env vars and flags), the web console
+- `docs/configuration.md`: every setting (env vars and flags), ports, metrics and log fields
+  (a test fails when the code reads an env var it doesn't list).
+- `README.md`: the web console
   section, "How it works" (including behaviour found while testing against the
   CLI), and "Not implemented".
 - `docs/local-testing.md` and the `examples/*` walkthroughs, when setup steps,

@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,6 +44,11 @@ type Config struct {
 	DisableCapabilities bool
 	// DeltaCutoffBytes: the CLI sends deltas only for checkpoints at least this large. Default 64 KiB.
 	DeltaCutoffBytes int
+	// Limits are the rate limits (see Limits for defaults).
+	Limits Limits
+	// TrustedProxies are the reverse proxies whose X-Forwarded-For and X-Forwarded-Proto headers
+	// are believed. From anyone else those headers are dropped.
+	TrustedProxies []netip.Prefix
 }
 
 type Server struct {
@@ -56,6 +62,7 @@ type Server struct {
 
 	draining atomic.Bool
 	audit    *auditStream
+	ops      *ops
 }
 
 func New(cfg Config, st *store.Store, kr *keys.Keyring, log *slog.Logger) *Server {
@@ -71,8 +78,10 @@ func New(cfg Config, st *store.Store, kr *keys.Keyring, log *slog.Logger) *Serve
 	if cfg.DeltaCutoffBytes == 0 {
 		cfg.DeltaCutoffBytes = 64 << 10
 	}
+	o := newOps(&cfg)
+	log = slog.New(withRequestID{log.Handler()})
 	return &Server{cfg: cfg, store: st, keys: kr, log: log, dekCache: map[string]cachedCipher{},
-		audit: &auditStream{w: cfg.AuditStream}}
+		audit: &auditStream{w: cfg.AuditStream}, ops: o}
 }
 
 const stackPath = "/api/stacks/{org}/{project}/{stack}"
@@ -84,7 +93,7 @@ const updatePath = stackPath + "/{kind}/{updateID}"
 func (s *Server) Handler(console http.Handler) http.Handler {
 	api := s.apiHandler()
 	probes := s.probes()
-	return s.logRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return s.observe(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
 			probes.ServeHTTP(w, r)
 			return
@@ -197,16 +206,6 @@ func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter 
 func (r *statusRecorder) WriteHeader(code int) {
 	r.status = code
 	r.ResponseWriter.WriteHeader(code)
-}
-
-func (s *Server) logRequests(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		rec := &statusRecorder{ResponseWriter: w, status: 200}
-		next.ServeHTTP(rec, r)
-		s.log.Info("request", "method", r.Method, "path", r.URL.Path, "query", r.URL.RawQuery,
-			"status", rec.status, "bytes", r.ContentLength, "dur", time.Since(start).Round(time.Microsecond))
-	})
 }
 
 func (s *Server) decompress(next http.Handler) http.Handler {
@@ -335,12 +334,12 @@ func (s *Server) stack(action access.Action, h http.HandlerFunc) http.HandlerFun
 			return
 		}
 		if err != nil {
-			s.internalError(w, err)
+			s.internalError(w, r, err)
 			return
 		}
 		level, err := s.levelOn(r, st)
 		if err != nil {
-			s.internalError(w, err)
+			s.internalError(w, r, err)
 			return
 		}
 		if level == access.None {
@@ -412,12 +411,12 @@ func (s *Server) lease(h http.HandlerFunc) http.HandlerFunc {
 		}
 		st, err := s.store.GetStack(r.Context(), r.PathValue("org"), r.PathValue("project"), r.PathValue("stack"))
 		if err != nil {
-			s.notFoundOr(w, err)
+			s.notFoundOr(w, r, err)
 			return
 		}
 		u, err := s.store.GetUpdate(r.Context(), st.ID, r.PathValue("updateID"))
 		if err != nil {
-			s.notFoundOr(w, err)
+			s.notFoundOr(w, r, err)
 			return
 		}
 		if u.LeaseHash == "" || u.LeaseHash != store.HashToken(tok) {
@@ -467,19 +466,19 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, apitype.ErrorResponse{Code: status, Message: msg})
 }
 
-func (s *Server) internalError(w http.ResponseWriter, err error) {
-	s.log.Error("internal error", "err", err)
+func (s *Server) internalError(w http.ResponseWriter, r *http.Request, err error) {
+	s.log.ErrorContext(r.Context(), "internal error", "err", err)
 	writeError(w, http.StatusInternalServerError, "Internal Server Error")
 }
 
-func (s *Server) notFoundOr(w http.ResponseWriter, err error) {
+func (s *Server) notFoundOr(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "Not Found")
 	case errors.Is(err, store.ErrConflict):
 		writeError(w, http.StatusConflict, "Conflict: "+strings.TrimPrefix(err.Error(), "conflict: "))
 	default:
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 	}
 }
 

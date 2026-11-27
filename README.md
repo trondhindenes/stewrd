@@ -36,7 +36,8 @@ Or run the binary against any Postgres yourself:
 go build -o bin/stewrd ./cmd/stewrd
 STEWRD_DATABASE_URL=postgres://user:pass@host:5432/stewrd \
 STEWRD_USER=alice STEWRD_ORG=acme ./bin/stewrd serve -addr :8080
-# On first start, a bootstrap access token is printed to the log (once).
+# On first start, the first admin's access token is written to ./data/bootstrap-token (never to
+# the log). Store it somewhere safe and delete the file.
 ```
 
 Schema migrations run automatically at startup. Several stewrd servers can share one database;
@@ -69,35 +70,30 @@ Create more tokens with `./bin/stewrd token create -user bob -name laptop` (with
 `STEWRD_DATABASE_URL` set).
 Tokens are stored as SHA-256 hashes.
 
-| Env / flag | Default | Meaning |
-|---|---|---|
-| `STEWRD_ADDR` / `-addr` (or `PORT`) | `:8080` | listen address |
-| `STEWRD_DATABASE_URL` / `-database` | — (required) | Postgres connection URL |
-| `STEWRD_CHECKPOINT_STORE` / `-checkpoints` | `<data>/checkpoints` | where checkpoint contents go: `gs://bucket/prefix/` (production) or `file:///path` (one server only) |
-| `STEWRD_KEEP_VERSIONS` / `-keep-versions` | `0` (all) | keep checkpoints for this many newest versions per stack |
-| `STEWRD_AUDIT_STDOUT` / `-audit-stdout` | `false` | also write every audit entry to stdout as a JSON line |
-| `STEWRD_AUDIT_RETENTION` / `-audit-retention` | `0` (forever) | how long audit log entries are kept, e.g. `400d` |
-| `STEWRD_PUBLIC_URL` / `-public-url` | (from requests) | the console's external URL, e.g. `https://pulumi.example.com` |
-| `STEWRD_SESSION_TTL` / `-session-ttl` | `8h` | console session lifetime |
-| `STEWRD_CONSOLE_TOKEN_LOGIN` | `true` | `false` allows only single sign-on in the console |
-| `STEWRD_OIDC_ISSUER`, `_CLIENT_ID`, `_CLIENT_SECRET` | — | single sign-on with an OpenID Connect provider (see below) |
-| `STEWRD_OIDC_SCOPES` | `openid email profile` | add `groups` if your provider needs it for the groups claim |
-| `STEWRD_OIDC_LOGIN_CLAIM` / `_GROUPS_CLAIM` | `preferred_username` (then `email`) / `groups` | which claims give the login and groups |
-| `STEWRD_OIDC_GROUP_PREFIX` | — | only groups with this prefix become teams (prefix removed) |
-| `STEWRD_OIDC_ADMIN_GROUP` | — | members of this group are org admins, everyone else members |
-| `STEWRD_OIDC_KEEP_TEAMS` | `false` | `true`: don't create teams for groups; ignore groups without a team |
-| `STEWRD_DELTA_CUTOFF_BYTES` / `-delta-cutoff-bytes` | `65536` | the CLI sends checkpoint deltas instead of the full state only for states at least this large |
-| `STEWRD_DISABLE_CAPABILITIES` / `-disable-capabilities` | `false` | `true`: don't offer delta checkpoints or batch encryption, so the CLI sends full checkpoints (for benchmarks and troubleshooting) |
-| `STEWRD_DRAIN_DELAY` / `-drain-delay` | `5s` | on SIGTERM, how long `/readyz` fails before the server stops accepting connections |
-| `STEWRD_PREVIEW_EVENT_RETENTION` / `-preview-event-retention` | `30d` | how long previews' step-by-step timelines are kept (`0` = forever) |
-| `STEWRD_UPDATE_EVENT_RETENTION` / `-update-event-retention` | `0` (forever) | the same for updates, refreshes, destroys and imports |
-| `STEWRD_DATA_DIR` / `-data` | `./data` | where the generated `master.key` file (and the default local checkpoint store) lives |
-| `STEWRD_KEY_PROVIDER` | `local` | where the master key comes from: `local`, `gcpkms://…` or `gcpsm://…` (see below) |
-| `STEWRD_PREVIOUS_KEY_PROVIDERS` | — | comma-separated providers kept only to read data keys they wrapped earlier |
-| `STEWRD_MASTER_KEY` | (generated file) | for `local`: base64 32-byte master key; takes precedence over `master.key` |
-| `STEWRD_BOOTSTRAP_TOKEN` | — | seed a known token instead of generating one (handy for CI) |
-| `STEWRD_ORG` / `-org` | `default` | the installation's org: the first part of every stack name (ADR 0001) |
-| `STEWRD_USER` / `-user` | `admin` | the first admin; gets the bootstrap token |
+Every setting (environment variables and flags, with defaults), the ports and the probe endpoints
+are listed in [docs/configuration.md](docs/configuration.md). The ones you always need are
+`STEWRD_DATABASE_URL`, `STEWRD_CHECKPOINT_STORE`, `STEWRD_ORG` and `STEWRD_KEY_PROVIDER`.
+
+## Running in production
+
+- **Container image:** `make image` builds `stewrd:dev`, a static binary on distroless, running as
+  a non-root user (UID 65532). It listens on 8080 (API, console, `/healthz`, `/readyz`), and serves
+  Prometheus metrics on 9090. It isn't published to a registry yet. How you deploy it (Kubernetes,
+  Cloud Run, Compose) is up to you (ADR 0004).
+- **TLS:** either terminate TLS at a load balancer or reverse proxy, and list it in
+  `STEWRD_TRUSTED_PROXIES` so client IPs and the scheme come through, or let stewrd serve HTTPS
+  itself with `STEWRD_TLS_CERT` and `STEWRD_TLS_KEY`. Renewed certificate files are picked up
+  without a restart. The proxy setup, and which headers stewrd trusts, are in
+  [docs/configuration.md](docs/configuration.md#tls-and-reverse-proxies).
+- **Logs:** JSON lines on stderr, one per request, with a request ID (taken from `X-Request-Id`,
+  or generated) that's also returned to the client and attached to errors. Tokens and sensitive
+  query parameters are never logged.
+- **Metrics and tracing:** Prometheus metrics for requests per route, running operations, lease
+  expiries, checkpoint sizes, key service and checkpoint store calls, live-view connections and
+  rate limiting. OpenTelemetry tracing turns on with the standard `OTEL_EXPORTER_OTLP_ENDPOINT`;
+  spans cover requests, database queries, checkpoint store and key service calls.
+- **Rate limits:** per access token, per client IP, and a stricter limit on console sign-in. The
+  pulumi CLI retries after a 429. Defaults and tuning are in the configuration reference.
 
 ## Secrets and the master key
 
@@ -358,7 +354,6 @@ opens an issue when it fails. It takes effect once the repository has a GitHub r
   pending replacements, refresh semantics). That means reimplementing part of the Pulumi engine and
   keeping it in step with every CLI release. Delta checkpoints already cut the upload volume. Revisit
   this if stacks with tens of thousands of resources become common.
-- No TLS: put it behind a reverse proxy.
 - The API is private and unversioned on Pulumi's side, and new CLI versions may call new routes.
   Use a CLI release from the supported window (see "Supported pulumi CLI versions").
 - Licensing: Pulumi sells a self-hosted Pulumi Cloud. Check its terms before commercial use.

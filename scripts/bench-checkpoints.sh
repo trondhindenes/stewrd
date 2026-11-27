@@ -35,7 +35,7 @@ run() { # $1 = label, $2 = "true" to disable capabilities
   psql_admin "CREATE DATABASE $db"
   STEWRD_DATABASE_URL="postgres://stewrd:stewrd@127.0.0.1:${STEWRD_PG_PORT:-55432}/$db?sslmode=disable" \
   STEWRD_CHECKPOINT_STORE="gs://stewrd-dev/$db/" STEWRD_DATA_DIR="$WORK/data-$1" STEWRD_ORG=acme \
-  STEWRD_BOOTSTRAP_TOKEN=bench STEWRD_USER=bench STEWRD_DISABLE_CAPABILITIES=$2 \
+  STEWRD_BOOTSTRAP_TOKEN=bench STEWRD_USER=bench STEWRD_DISABLE_CAPABILITIES=$2 STEWRD_LOG_FORMAT=text \
     "$WORK/stewrd" serve -addr "127.0.0.1:$PORT" >"$WORK/$1.log" 2>&1 &
   local pid=$!
   for _ in $(seq 50); do curl -sf "$URL/healthz" >/dev/null && break; sleep 0.1; done

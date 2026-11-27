@@ -111,7 +111,7 @@ func (s *Server) keyRoutes(mux *http.ServeMux) {
 func (s *Server) keyStatus(w http.ResponseWriter, r *http.Request) {
 	counts, err := s.store.KeyProviderCounts(r.Context())
 	if err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	if _, ok := counts[s.keys.Active().ID()]; !ok {
@@ -131,7 +131,7 @@ func (s *Server) rewrap(w http.ResponseWriter, r *http.Request) {
 	moved, err := RewrapDataKeys(r.Context(), s.store, s.keys, s.log, RewrapOptions{All: req.All})
 	auditDetail(r, "moved", moved)
 	if err != nil {
-		s.keyServiceError(w, err)
+		s.keyServiceError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, RewrapResponse{Moved: moved})
@@ -143,7 +143,7 @@ func (s *Server) rotateStackKey(w http.ResponseWriter, r *http.Request) {
 	st := stackFrom(r)
 	wrapped, provider, err := s.keys.NewWrappedDEK(r.Context(), st.ID)
 	if err != nil {
-		s.keyServiceError(w, err)
+		s.keyServiceError(w, r, err)
 		return
 	}
 	v, err := s.store.RotateStackKey(r.Context(), st.ID, st.DEKVersion, wrapped, provider)
@@ -152,7 +152,7 @@ func (s *Server) rotateStackKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	auditDetail(r, "version", v)

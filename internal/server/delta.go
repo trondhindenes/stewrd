@@ -9,6 +9,7 @@ import (
 	"github.com/hexops/gotextdiff"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/apitype"
 
+	"stewrd/internal/obs"
 	"stewrd/internal/store"
 )
 
@@ -44,8 +45,9 @@ func (s *Server) patchCheckpointVerbatim(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "invalid checkpoint: not an untyped deployment")
 		return
 	}
+	obs.CheckpointBytes.WithLabelValues("verbatim").Observe(float64(len(req.UntypedDeployment)))
 	if err := s.store.SaveCheckpointVerbatim(r.Context(), u, req.UntypedDeployment, req.SequenceNumber); err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -62,6 +64,7 @@ func (s *Server) patchCheckpointDelta(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	obs.CheckpointBytes.WithLabelValues("delta").Observe(float64(len(req.DeploymentDelta)))
 	var edits []gotextdiff.TextEdit
 	if err := json.Unmarshal(req.DeploymentDelta, &edits); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid checkpoint delta: "+err.Error())

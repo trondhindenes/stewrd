@@ -26,7 +26,16 @@ type Store interface {
 }
 
 // Open returns the Store for rawURL.
+// Every call is traced and counted (see package obs).
 func Open(ctx context.Context, rawURL string) (Store, error) {
+	s, err := open(ctx, rawURL)
+	if err != nil {
+		return nil, err
+	}
+	return traced{s}, nil
+}
+
+func open(ctx context.Context, rawURL string) (Store, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, fmt.Errorf("parsing blob store URL: %w", err)

@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -26,6 +27,23 @@ import (
 	"stewrd/internal/server"
 	"stewrd/internal/store"
 )
+
+func envInt(key string, def int) int {
+	if v, err := strconv.Atoi(os.Getenv(key)); err == nil {
+		return v
+	}
+	return def
+}
+
+func envFloat(key string, def float64) float64 {
+	if v, err := strconv.ParseFloat(os.Getenv(key), 64); err == nil {
+		return v
+	}
+	return def
+}
+
+// version is set at build time (-ldflags "-X main.version=...").
+var version = "dev"
 
 func env(key, def string) string {
 	if v := os.Getenv(key); v != "" {
@@ -55,6 +73,9 @@ func run(args []string) error {
 		return keysCmd(args)
 	case "users":
 		return usersCmd(args)
+	case "version":
+		fmt.Println(version)
+		return nil
 	default:
 		return fmt.Errorf("unknown command %q (want serve | token create | users set | keys rewrap)", cmd)
 	}
@@ -128,9 +149,43 @@ func serve(args []string) error {
 		"the CLI sends checkpoint deltas only for states at least this large")
 	auditStdout := fs.Bool("audit-stdout", os.Getenv("STEWRD_AUDIT_STDOUT") == "true",
 		"also write every audit entry to stdout as a JSON line (for a log collector or SIEM)")
+	logFormat := fs.String("log-format", env("STEWRD_LOG_FORMAT", "json"), "log format: json or text")
+	logLevel := fs.String("log-level", env("STEWRD_LOG_LEVEL", "info"), "log level: debug, info, warn or error")
+	metricsAddr := fs.String("metrics-addr", env("STEWRD_METRICS_ADDR", ""),
+		"serve Prometheus metrics at /metrics on this address, e.g. :9090 (empty: off)")
+	tlsCert := fs.String("tls-cert", env("STEWRD_TLS_CERT", ""), "serve HTTPS with this certificate file (PEM)")
+	tlsKey := fs.String("tls-key", env("STEWRD_TLS_KEY", ""), "the certificate's private key file (PEM)")
+	trustedProxies := fs.String("trusted-proxies", env("STEWRD_TRUSTED_PROXIES", ""),
+		"comma-separated CIDRs of reverse proxies whose X-Forwarded-For/-Proto headers are trusted")
+	tokenRate := fs.Float64("rate-limit-token", envFloat("STEWRD_RATE_LIMIT_TOKEN", 100),
+		"requests per second per access token (0: no limit)")
+	tokenBurst := fs.Int("rate-limit-token-burst", envInt("STEWRD_RATE_LIMIT_TOKEN_BURST", 300), "burst for the per-token limit")
+	ipRate := fs.Float64("rate-limit-ip", envFloat("STEWRD_RATE_LIMIT_IP", 200), "requests per second per client IP (0: no limit)")
+	ipBurst := fs.Int("rate-limit-ip-burst", envInt("STEWRD_RATE_LIMIT_IP_BURST", 400), "burst for the per-IP limit")
+	signInRate := fs.Int("rate-limit-sign-in", envInt("STEWRD_RATE_LIMIT_SIGN_IN", 10),
+		"console sign-in attempts per minute per client IP (0: no limit)")
 	_ = fs.Parse(args)
 
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	log, err := newLogger(os.Stderr, *logFormat, *logLevel)
+	if err != nil {
+		return err
+	}
+	proxies, err := parsePrefixes(*trustedProxies)
+	if err != nil {
+		return err
+	}
+	if (*tlsCert == "") != (*tlsKey == "") {
+		return errors.New("set both STEWRD_TLS_CERT and STEWRD_TLS_KEY, or neither")
+	}
+	stopTracing, err := setupTracing(context.Background(), log)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = stopTracing(ctx)
+	}()
 
 	st, err := openStore(sc, log)
 	if err != nil {
@@ -173,7 +228,13 @@ func serve(args []string) error {
 		if err := st.CreateUser(ctx, *user, access.RoleAdmin); err != nil {
 			return err
 		}
-		log.Info("created the first admin and their access token (shown once)", "user", *user, "token", tok)
+		// Not logged: logs are often collected and kept. The file is readable only by stewrd.
+		path := filepath.Join(*dataDir, "bootstrap-token")
+		if err := os.WriteFile(path, []byte(tok+"\n"), 0o600); err != nil {
+			return fmt.Errorf("writing the bootstrap token: %w", err)
+		}
+		log.Info("created the first admin; their access token is in a file (delete it once you've stored it)",
+			"user", *user, "file", path)
 	}
 	var retention store.Retention
 	if retention.Previews, err = parseDays(*previewRetention); err != nil {
@@ -187,7 +248,17 @@ func serve(args []string) error {
 	}
 	go maintain(st, retention, log)
 
-	cfg := server.Config{Org: *org, DisableCapabilities: *noCaps, DeltaCutoffBytes: *deltaCutoff}
+	off := func(v float64) float64 { // the flags use 0 for "no limit"; server.Limits uses negative
+		if v <= 0 {
+			return -1
+		}
+		return v
+	}
+	cfg := server.Config{Org: *org, DisableCapabilities: *noCaps, DeltaCutoffBytes: *deltaCutoff,
+		TrustedProxies: proxies, Limits: server.Limits{
+			TokenRate: off(*tokenRate), TokenBurst: *tokenBurst, IPRate: off(*ipRate), IPBurst: *ipBurst,
+			SignInPerMinute: int(off(float64(*signInRate))),
+		}}
 	if *auditStdout {
 		cfg.AuditStream = os.Stdout // request logs go to stderr, so stdout is only audit entries
 	}
@@ -217,9 +288,26 @@ func serve(args []string) error {
 	if con != nil {
 		hs.RegisterOnShutdown(con.Shutdown) // end live streams so browsers reconnect elsewhere
 	}
-	errCh := make(chan error, 1)
-	go func() { errCh <- hs.ListenAndServe() }()
-	log.Info("listening", "addr", *addr, "data", *dataDir)
+	errCh := make(chan error, 2)
+	if *tlsCert != "" {
+		cr, err := newCertReloader(*tlsCert, *tlsKey, log)
+		if err != nil {
+			return err
+		}
+		hs.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: cr.GetCertificate}
+		go func() { errCh <- hs.ListenAndServeTLS("", "") }()
+	} else {
+		go func() { errCh <- hs.ListenAndServe() }()
+	}
+	log.Info("listening", "version", version, "addr", *addr, "tls", *tlsCert != "", "data", *dataDir)
+	if *metricsAddr != "" {
+		mux := http.NewServeMux()
+		mux.Handle("GET /metrics", srv.MetricsHandler())
+		ms := &http.Server{Addr: *metricsAddr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+		go func() { errCh <- ms.ListenAndServe() }()
+		defer ms.Close()
+		log.Info("serving metrics", "addr", *metricsAddr, "path", "/metrics")
+	}
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)

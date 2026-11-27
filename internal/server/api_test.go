@@ -43,6 +43,8 @@ type envOpts struct {
 	keepVersions int
 	keyring      *keys.Keyring // default: a local key file shared by all servers
 	keyCacheTTL  time.Duration
+	config       func(*server.Config) // adjust the server's config
+	logTo        io.Writer            // JSON request logs (default: discarded)
 }
 
 func newEnv(t *testing.T, opts ...envOpts) *env {
@@ -89,9 +91,16 @@ func (e *env) addServer(o envOpts) *httptest.Server {
 		}
 		kr = keys.NewKeyring(local)
 	}
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv := server.New(server.Config{Org: "acme", LeaseDuration: o.lease, KeyCacheTTL: o.keyCacheTTL},
-		e.openStore(), kr, log)
+	logTo := o.logTo
+	if logTo == nil {
+		logTo = io.Discard
+	}
+	log := slog.New(slog.NewJSONHandler(logTo, nil))
+	cfg := server.Config{Org: "acme", LeaseDuration: o.lease, KeyCacheTTL: o.keyCacheTTL}
+	if o.config != nil {
+		o.config(&cfg)
+	}
+	srv := server.New(cfg, e.openStore(), kr, log)
 	hs := httptest.NewServer(srv.Handler(nil))
 	e.t.Cleanup(hs.Close)
 	e.srvs = append(e.srvs, hs)

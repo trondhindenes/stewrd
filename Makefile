@@ -7,7 +7,7 @@ DATABASE_URL = postgres://stewrd:stewrd@127.0.0.1:$(STEWRD_PG_PORT)/stewrd?sslmo
 export STORAGE_EMULATOR_HOST = http://127.0.0.1:$(STEWRD_GCS_PORT)
 DEV_BUCKET = stewrd-dev
 
-.PHONY: dev down build test e2e cli-matrix run
+.PHONY: dev down build test e2e cli-matrix run image
 
 ## dev: start Postgres (and the other local dependencies) with Docker Compose
 dev:
@@ -37,5 +37,9 @@ cli-matrix: dev
 ## run: run the server against the compose Postgres, with a known dev token
 run: dev build
 	STEWRD_DATABASE_URL='$(DATABASE_URL)' STEWRD_CHECKPOINT_STORE=gs://$(DEV_BUCKET)/local/ \
-	STEWRD_BOOTSTRAP_TOKEN=local-test-token \
+	STEWRD_BOOTSTRAP_TOKEN=local-test-token STEWRD_LOG_FORMAT=text \
 	STEWRD_USER=me STEWRD_ORG=demo-org ./bin/stewrd serve -addr 127.0.0.1:$${PORT:-8080}
+
+## image: build the container image stewrd:dev (not pushed anywhere)
+image:
+	docker build --build-arg VERSION=$$(git describe --always --dirty) -t stewrd:dev .

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"stewrd/internal/obs"
 	"strconv"
 	"time"
 
@@ -67,6 +68,8 @@ func (c *Console) liveStream(w http.ResponseWriter, r *http.Request, u *store.Up
 	h.Set("Cache-Control", "no-cache")
 	h.Set("X-Accel-Buffering", "no") // don't let a reverse proxy buffer the stream
 	w.WriteHeader(http.StatusOK)
+	obs.LiveConnections.Inc()
+	defer obs.LiveConnections.Dec()
 
 	var pos int64
 	if id, err := strconv.ParseInt(r.Header.Get("Last-Event-ID"), 10, 64); err == nil && id > 0 {

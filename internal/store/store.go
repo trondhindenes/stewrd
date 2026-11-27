@@ -21,9 +21,12 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/exaring/otelpgx"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	"stewrd/internal/access"
 	"stewrd/internal/blob"
+	"stewrd/internal/obs"
 )
 
 var (
@@ -66,10 +69,12 @@ func Open(ctx context.Context, dsn string, opts Options) (*Store, error) {
 	if opts.Log == nil {
 		opts.Log = slog.New(slog.DiscardHandler)
 	}
-	db, err := sql.Open("pgx", dsn)
+	pcfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("parsing the database URL: %w", err)
 	}
+	pcfg.Tracer = otelpgx.NewTracer() // a span per query, when tracing is on
+	db := stdlib.OpenDB(*pcfg)
 	db.SetMaxOpenConns(20)
 	db.SetConnMaxIdleTime(5 * time.Minute)
 	pingCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -650,6 +655,7 @@ func (s *Store) abandon(ctx context.Context, tx *sql.Tx, st *Stack, now int64) (
 	if err != nil {
 		return nil, err
 	}
+	obs.LeaseExpiries.Inc()
 	if err := notify(ctx, tx, st.ActiveUpdate); err != nil {
 		return nil, err
 	}
@@ -879,4 +885,12 @@ func (s *Store) LookupSession(ctx context.Context, id string) (string, error) {
 func (s *Store) DeleteSession(ctx context.Context, id string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE hash=$1 OR expires<=$2`, HashToken(id), time.Now().Unix())
 	return err
+}
+
+// CountRunningUpdates is how many operations (updates, previews, ...) are running across all
+// servers.
+func (s *Store) CountRunningUpdates(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM updates WHERE status='running'`).Scan(&n)
+	return n, err
 }

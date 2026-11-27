@@ -46,7 +46,7 @@ export STEWRD_CHECKPOINT_STORE="gs://stewrd-dev/$DB/" STEWRD_DATA_DIR=$WORK/data
 
 start_server() {
   # A tiny delta cutoff so even these small stacks exercise delta checkpoints.
-  STEWRD_BOOTSTRAP_TOKEN=$TOKEN STEWRD_USER=tester STEWRD_ORG=acme STEWRD_DRAIN_DELAY=0s STEWRD_DELTA_CUTOFF_BYTES=1 \
+  STEWRD_BOOTSTRAP_TOKEN=$TOKEN STEWRD_USER=tester STEWRD_ORG=acme STEWRD_DRAIN_DELAY=0s STEWRD_DELTA_CUTOFF_BYTES=1 STEWRD_LOG_FORMAT=text \
     "$WORK/stewrd" serve -addr "127.0.0.1:$PORT" >>"$WORK/server.log" 2>&1 &
   SERVER_PID=$!
   for _ in $(seq 50); do curl -sf "$URL/api/capabilities" >/dev/null && break; sleep 0.1; done
@@ -192,7 +192,7 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: token wrong' "$
 [ "$code" = 401 ] && pass "bad token -> 401" || fail "bad token got $code"
 
 step "checkpoint protocol"
-grep -q 'path=/api/stacks/acme/demo/[a-z]*/update/[^ ]*/checkpointdelta[^ ]* query="" status=204' "$WORK/server.log" \
+grep -q 'path=/api/stacks/acme/demo/[a-z]*/update/[^ ]*/checkpointdelta .*status=204' "$WORK/server.log" \
   && pass "the CLI sent delta checkpoints" || fail "no delta checkpoints were used"
 if grep -q 'checkpointdelta.*status=4' "$WORK/server.log"; then fail "deltas were rejected"; else pass "no delta was rejected"; fi
 grep -q 'path=/api/stacks/acme/demo/[a-z]*/batch-encrypt' "$WORK/server.log" \

@@ -101,7 +101,7 @@ func (s *Server) tokenOwner(w http.ResponseWriter, r *http.Request, kind tokens.
 		team := r.PathValue("team")
 		ok, err := s.store.TeamExists(r.Context(), team)
 		if err != nil {
-			s.internalError(w, err)
+			s.internalError(w, r, err)
 			return "", false
 		}
 		if !ok {
@@ -122,7 +122,7 @@ func (s *Server) listTokens(kind tokens.Kind) http.HandlerFunc {
 		}
 		list, err := s.store.ListTokens(r.Context(), kind, owner)
 		if err != nil {
-			s.internalError(w, err)
+			s.internalError(w, r, err)
 			return
 		}
 		resp := ListTokensResponse{Tokens: []TokenInfo{}}
@@ -151,7 +151,7 @@ func (s *Server) createToken(kind tokens.Kind) http.HandlerFunc {
 		}
 		value, err := s.store.CreateAccessToken(r.Context(), t)
 		if err != nil {
-			s.internalError(w, err)
+			s.internalError(w, r, err)
 			return
 		}
 		auditTarget(r, string(kind)+":"+owner)
@@ -173,7 +173,7 @@ func (s *Server) revokeToken(kind tokens.Kind) http.HandlerFunc {
 		auditDetail(r, "kind", string(kind))
 		auditDetail(r, "token", r.PathValue("id"))
 		if err := s.store.RevokeToken(r.Context(), r.PathValue("id"), kind, owner); err != nil {
-			s.notFoundOr(w, err)
+			s.notFoundOr(w, r, err)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"stewrd/internal/obs"
 	"strconv"
 	"strings"
 	"time"
@@ -87,12 +88,12 @@ func (s *Server) listStacks(w http.ResponseWriter, r *http.Request) {
 		TagName: q.Get("tagName"), TagValue: q.Get("tagValue"),
 	})
 	if err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	readable, err := s.readable(r, items)
 	if err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	resp := apitype.ListStacksResponse{Stacks: []apitype.StackSummary{}}
@@ -128,7 +129,7 @@ func (s *Server) readable(r *http.Request, items []store.StackListItem) ([]store
 func (s *Server) projectExists(w http.ResponseWriter, r *http.Request) {
 	ok, err := s.store.ProjectExists(r.Context(), r.PathValue("org"), r.PathValue("project"))
 	if err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	if !ok {
@@ -158,7 +159,7 @@ func (s *Server) createStack(w http.ResponseWriter, r *http.Request) {
 	}
 	dek, provider, err := s.keys.NewWrappedDEK(r.Context(), st.ID)
 	if err != nil {
-		s.keyServiceError(w, err)
+		s.keyServiceError(w, r, err)
 		return
 	}
 	st.DEK, st.DEKProvider = dek, provider
@@ -191,7 +192,7 @@ func (s *Server) createStack(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, fmt.Sprintf("Conflict: Stack '%s' already exists", req.StackName))
 			return
 		}
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, apitype.CreateStackResponse{})
@@ -221,7 +222,7 @@ func (s *Server) deleteStack(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if n, err := s.resourceCount(r, st, -1); err != nil {
-			s.internalError(w, err)
+			s.internalError(w, r, err)
 			return
 		} else if n > 0 {
 			// The CLI matches on this exact message to offer --force.
@@ -230,7 +231,7 @@ func (s *Server) deleteStack(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.store.DeleteStack(r.Context(), st.ID); err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -265,7 +266,7 @@ func (s *Server) renameStack(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "Conflict: a stack with that name already exists")
 			return
 		}
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -279,7 +280,7 @@ func (s *Server) updateTags(w http.ResponseWriter, r *http.Request) {
 	}
 	auditDetail(r, "tags", tags)
 	if err := s.store.SetTags(r.Context(), stackFrom(r).ID, tags); err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -307,7 +308,7 @@ func (s *Server) exportStack(w http.ResponseWriter, r *http.Request) {
 		}
 		b = emptyDeployment
 	} else if err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -328,12 +329,12 @@ func (s *Server) importStack(w http.ResponseWriter, r *http.Request) {
 	}
 	b, err := json.Marshal(dep)
 	if err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	id, err := s.store.ImportDeployment(r.Context(), st.ID, b, countResources(dep.Deployment))
 	if err != nil {
-		s.notFoundOr(w, err)
+		s.notFoundOr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, apitype.ImportStackResponse{UpdateID: id})
@@ -344,7 +345,7 @@ func (s *Server) stackOutputs(w http.ResponseWriter, r *http.Request) {
 	resp := apitype.StackOutputsResponse{State: apitype.StackOutputsCompleted}
 	b, _, err := s.store.LatestCheckpoint(r.Context(), st.ID, st.Version)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	if err == nil {
@@ -407,7 +408,7 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 	}
 	ups, err := s.store.History(r.Context(), st.ID, pageSize, offset)
 	if err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	resp := apitype.GetHistoryResponse{Updates: []apitype.UpdateInfo{}}
@@ -424,7 +425,7 @@ type updateInfoResponse struct {
 func (s *Server) latestUpdate(w http.ResponseWriter, r *http.Request) {
 	ups, err := s.store.History(r.Context(), stackFrom(r).ID, 1, 0)
 	if err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	if len(ups) == 0 {
@@ -442,7 +443,7 @@ func (s *Server) updateByVersion(w http.ResponseWriter, r *http.Request) {
 	}
 	u, err := s.store.UpdateByVersion(r.Context(), stackFrom(r).ID, v)
 	if err != nil {
-		s.notFoundOr(w, err)
+		s.notFoundOr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, updateInfoResponse{Info: s.updateInfo(u)})
@@ -503,8 +504,8 @@ const maxCachedKeys = 10000
 
 // keyServiceError reports a failure to reach the key provider as 503, so the CLI's retries kick
 // in and operators see an availability problem rather than a bug.
-func (s *Server) keyServiceError(w http.ResponseWriter, err error) {
-	s.log.Error("key provider error", "err", err)
+func (s *Server) keyServiceError(w http.ResponseWriter, r *http.Request, err error) {
+	s.log.ErrorContext(r.Context(), "key provider error", "err", err)
 	writeError(w, http.StatusServiceUnavailable, "Service Unavailable: the key provider is unreachable")
 }
 
@@ -516,12 +517,12 @@ func (s *Server) encrypt(w http.ResponseWriter, r *http.Request) {
 	}
 	c, err := s.cipherFor(r.Context(), stackFrom(r))
 	if err != nil {
-		s.keyServiceError(w, err)
+		s.keyServiceError(w, r, err)
 		return
 	}
 	ct, err := c.Encrypt(req.Plaintext)
 	if err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, apitype.EncryptValueResponse{Ciphertext: ct})
@@ -536,7 +537,7 @@ func (s *Server) decrypt(w http.ResponseWriter, r *http.Request) {
 	auditDetail(r, "values", 1)
 	c, err := s.cipherFor(r.Context(), stackFrom(r))
 	if err != nil {
-		s.keyServiceError(w, err)
+		s.keyServiceError(w, r, err)
 		return
 	}
 	pt, err := c.Decrypt(req.Ciphertext)
@@ -555,14 +556,14 @@ func (s *Server) batchEncrypt(w http.ResponseWriter, r *http.Request) {
 	}
 	c, err := s.cipherFor(r.Context(), stackFrom(r))
 	if err != nil {
-		s.keyServiceError(w, err)
+		s.keyServiceError(w, r, err)
 		return
 	}
 	resp := apitype.BatchEncryptResponse{Ciphertexts: make([][]byte, 0, len(req.Plaintexts))}
 	for _, pt := range req.Plaintexts {
 		ct, err := c.Encrypt(pt)
 		if err != nil {
-			s.internalError(w, err)
+			s.internalError(w, r, err)
 			return
 		}
 		resp.Ciphertexts = append(resp.Ciphertexts, ct)
@@ -579,7 +580,7 @@ func (s *Server) batchDecrypt(w http.ResponseWriter, r *http.Request) {
 	auditDetail(r, "values", len(req.Ciphertexts))
 	c, err := s.cipherFor(r.Context(), stackFrom(r))
 	if err != nil {
-		s.keyServiceError(w, err)
+		s.keyServiceError(w, r, err)
 		return
 	}
 	// The CLI looks results up by the base64 encoding of each ciphertext.
@@ -622,7 +623,7 @@ func (s *Server) createUpdate(kind string) http.HandlerFunc {
 		u := &store.Update{ID: store.NewID(), StackID: stackFrom(r).ID, Kind: kind, Status: "not started",
 			Program: prog}
 		if err := s.store.CreateUpdate(r.Context(), u); err != nil {
-			s.internalError(w, err)
+			s.internalError(w, r, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, apitype.UpdateProgramResponse{UpdateID: u.ID})
@@ -639,7 +640,7 @@ func (s *Server) loadUpdate(w http.ResponseWriter, r *http.Request) (*store.Upda
 	}
 	u, err := s.store.GetUpdate(r.Context(), stackFrom(r).ID, r.PathValue("updateID"))
 	if err != nil {
-		s.notFoundOr(w, err)
+		s.notFoundOr(w, r, err)
 		return nil, false
 	}
 	return u, true
@@ -669,7 +670,7 @@ func (s *Server) startUpdate(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "Conflict: Another update is currently in progress.")
 			return
 		}
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	if rec := auditFrom(r.Context()); rec != nil {
@@ -706,7 +707,7 @@ func (s *Server) cancelUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.CancelUpdate(r.Context(), u); err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -729,11 +730,12 @@ func (s *Server) patchCheckpoint(w http.ResponseWriter, r *http.Request) {
 	b, err := json.Marshal(apitype.UntypedDeployment{Version: req.Version, Features: req.Features,
 		Deployment: req.Deployment})
 	if err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
+	obs.CheckpointBytes.WithLabelValues("full").Observe(float64(len(b)))
 	if err := s.store.SaveCheckpoint(r.Context(), u, b); err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -774,13 +776,13 @@ func (s *Server) saveEvents(w http.ResponseWriter, r *http.Request, events []jso
 		seqs[i] = head.Sequence
 		if head.SummaryEvent != nil && len(head.SummaryEvent.ResourceChanges) > 0 {
 			if err := s.store.SetResourceChanges(r.Context(), u.ID, head.SummaryEvent.ResourceChanges); err != nil {
-				s.internalError(w, err)
+				s.internalError(w, r, err)
 				return
 			}
 		}
 	}
 	if err := s.store.SaveEvents(r.Context(), u.ID, events, seqs); err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -799,7 +801,7 @@ func (s *Server) renewLease(w http.ResponseWriter, r *http.Request) {
 	}
 	exp, err := s.store.RenewLease(r.Context(), u.ID, d)
 	if err != nil {
-		s.notFoundOr(w, err)
+		s.notFoundOr(w, r, err)
 		return
 	}
 	_, tok, _ := strings.Cut(r.Header.Get("Authorization"), " ")
@@ -825,13 +827,13 @@ func (s *Server) completeUpdate(w http.ResponseWriter, r *http.Request) {
 	if u.Kind != "preview" {
 		n, err := s.resourceCount(r, stackFrom(r), u.Version)
 		if err != nil {
-			s.internalError(w, err)
+			s.internalError(w, r, err)
 			return
 		}
 		count = n
 	}
 	if err := s.store.CompleteUpdate(r.Context(), u, status, count); err != nil {
-		s.internalError(w, err)
+		s.internalError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

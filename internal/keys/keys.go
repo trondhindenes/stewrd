@@ -6,6 +6,8 @@
 package keys
 
 import (
+	"go.opentelemetry.io/otel/attribute"
+
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -13,6 +15,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"stewrd/internal/obs"
 	"strings"
 )
 
@@ -59,7 +62,7 @@ func (k *Keyring) NewWrappedDEK(ctx context.Context, stackID string) (wrapped []
 	if _, err := rand.Read(dek); err != nil {
 		return nil, "", err
 	}
-	w, err := k.active.Wrap(ctx, dek, dekAAD(stackID))
+	w, err := wrapWith(ctx, k.active, dek, dekAAD(stackID))
 	if err != nil {
 		return nil, "", fmt.Errorf("wrapping data key with %s: %w", k.active.ID(), err)
 	}
@@ -89,7 +92,7 @@ func (k *Keyring) unwrap(ctx context.Context, stackID, providerID string, wrappe
 	if err != nil {
 		return nil, err
 	}
-	dek, err := p.Unwrap(ctx, wrapped, dekAAD(stackID))
+	dek, err := unwrapWith(ctx, p, wrapped, dekAAD(stackID))
 	if err != nil {
 		return nil, fmt.Errorf("unwrapping data key with %s: %w", p.ID(), err)
 	}
@@ -152,7 +155,7 @@ func (k *Keyring) RewrapAlways(ctx context.Context, stackID, providerID string, 
 	if err != nil {
 		return nil, "", false, err
 	}
-	w, err := k.active.Wrap(ctx, dek, dekAAD(stackID))
+	w, err := wrapWith(ctx, k.active, dek, dekAAD(stackID))
 	if err != nil {
 		return nil, "", false, fmt.Errorf("wrapping data key with %s: %w", k.active.ID(), err)
 	}
@@ -255,4 +258,20 @@ func open(aead cipher.AEAD, ciphertext, aad []byte) ([]byte, error) {
 		return nil, errors.New("malformed ciphertext")
 	}
 	return aead.Open(nil, ciphertext[1:1+ns], ciphertext[1+ns:], aad)
+}
+
+// wrapWith and unwrapWith call a provider with a span and a metric (a provider may be a remote
+// key service).
+func wrapWith(ctx context.Context, p Provider, dek, aad []byte) ([]byte, error) {
+	ctx, span := obs.Span(ctx, "keys.wrap", attribute.String("keys.provider", p.ID()))
+	w, err := p.Wrap(ctx, dek, aad)
+	obs.KeyCalls.WithLabelValues(p.ID(), "wrap", span.End(err)).Inc()
+	return w, err
+}
+
+func unwrapWith(ctx context.Context, p Provider, wrapped, aad []byte) ([]byte, error) {
+	ctx, span := obs.Span(ctx, "keys.unwrap", attribute.String("keys.provider", p.ID()))
+	dek, err := p.Unwrap(ctx, wrapped, aad)
+	obs.KeyCalls.WithLabelValues(p.ID(), "unwrap", span.End(err)).Inc()
+	return dek, err
 }
