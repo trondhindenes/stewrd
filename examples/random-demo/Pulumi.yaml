@@ -1,0 +1,47 @@
+name: random-demo
+description: Throwaway stack for testing the self-hosted backend. Only uses the "random" provider, so nothing real is created and no cloud credentials are needed.
+runtime: yaml
+
+config:
+  greeting:
+    type: string
+    default: hello
+  dbPassword:
+    type: string   # set with: pulumi config set --secret dbPassword <value>
+
+resources:
+  # A random two-word name, e.g. "brave-otter".
+  serverName:
+    type: random:RandomPet
+    properties:
+      length: 2
+
+  # Two random passwords. Their results are secrets in state and outputs.
+  adminPassword:
+    type: random:RandomPassword
+    properties:
+      length: 20
+      special: true
+
+  apiKey:
+    type: random:RandomPassword
+    properties:
+      length: 32
+      special: false
+
+  # A child resource, so the console shows a parent/child tree.
+  suffix:
+    type: random:RandomString
+    properties:
+      length: 6
+      special: false
+      upper: false
+    options:
+      parent: ${serverName}
+
+outputs:
+  greeting: ${greeting}
+  hostname: ${serverName.id}-${suffix.result}.example.internal
+  adminPassword: ${adminPassword.result}
+  apiKey: ${apiKey.result}
+  dbPassword: ${dbPassword}

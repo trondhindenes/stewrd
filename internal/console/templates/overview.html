@@ -1,0 +1,43 @@
+{{define "content"}}
+{{template "stackhead" .}}
+<div class="cards">
+  <div class="card">
+    <div class="label">Last update</div>
+    {{with .Last}}
+    <div class="value">{{template "status" .Status}}</div>
+    <div class="sub"><a href="{{$.Stack.Path}}/updates/{{.Version}}">{{kindverb .Kind}} #{{.Version}}</a> · <span title="{{abstime .EndTime}}">{{ago .EndTime}}</span></div>
+    {{else}}<div class="value muted">Never updated</div>{{end}}
+  </div>
+  <div class="card">
+    <div class="label">Resources</div>
+    <div class="value">{{.ResourceCount}}</div>
+    <div class="sub"><a href="{{.Stack.Path}}/resources">View resources</a></div>
+  </div>
+  <div class="card">
+    <div class="label">Version</div>
+    <div class="value">{{.Stack.Version}}</div>
+    <div class="sub"><a href="{{.Stack.Path}}/updates">Update history</a></div>
+  </div>
+  <div class="card">
+    <div class="label">Changes in last update</div>
+    <div class="value changes">{{with .Last}}{{template "changeslong" .Changes}}{{else}}<span class="muted">—</span>{{end}}</div>
+  </div>
+</div>
+
+<div class="cols">
+  <section class="panel">
+    <h2>Outputs</h2>
+    {{if .Outputs}}{{template "kvtable" .Outputs}}{{else}}<p class="muted">This stack has no outputs.</p>{{end}}
+  </section>
+  <section class="panel">
+    <h2>Tags</h2>
+    {{if .Tags}}{{template "kvtable" .Tags}}{{else}}<p class="muted">No tags.</p>{{end}}
+  </section>
+</div>
+
+<section class="panel">
+  <h2>Recent updates <a class="more" href="{{.Stack.Path}}/updates">All updates →</a></h2>
+  {{if .Updates}}{{template "updatetable" dict "Rows" .Updates "Path" .Stack.Path}}
+  {{else}}<p class="muted">No updates yet. Run <code>pulumi up</code> to deploy this stack.</p>{{end}}
+</section>
+{{end}}

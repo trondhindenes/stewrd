@@ -1,0 +1,133 @@
+# stewrd (prototype)
+
+A minimal self-hosted backend that speaks the Pulumi Cloud REST protocol, so the stock `pulumi`
+CLI can use it with `pulumi login http://your-server`. It provides:
+
+- **State storage** with full version history (`stack export --version N`, `stack history`).
+- **Locking**: one active update per stack, enforced through update leases. A crashed CLI's lock is
+  freed when its lease expires, and `pulumi cancel` works.
+- **Managed secrets** (the "service" secrets provider): users need no passphrase or KMS setup. The
+  server owns the keys, using one AES-256-GCM data key per stack, wrapped by a master key.
+  Ciphertext is bound to the stack's ID, so it can't be decrypted under another stack, and it still
+  works after a rename.
+- Tags, stack listing and filtering, rename, import/export, refresh, destroy, and `stack rm`.
+
+Background research, including the API surface and source references: [docs/findings.md](docs/findings.md).
+
+**Want to try it?** [docs/local-testing.md](docs/local-testing.md) walks through starting the
+server, logging in, and deploying a throwaway stack from [examples/random-demo](examples/random-demo)
+(random passwords and names only, no cloud credentials). After that,
+[examples/aws-ec2-demo](examples/aws-ec2-demo/README.md) deploys a real EC2 web server in its own VPC,
+using your own AWS credentials.
+
+## Run
+
+```sh
+go build -o bin/stewrd ./cmd/stewrd
+STEWRD_USER=alice STEWRD_ORGS=acme ./bin/stewrd serve -addr :8080
+# On first start, a bootstrap access token is printed to the log (once).
+```
+
+Then, on a client:
+
+```sh
+export PULUMI_ACCESS_TOKEN=<token>   # or paste it when `pulumi login` prompts
+export PULUMI_SKIP_UPDATE_CHECK=true
+pulumi login http://localhost:8080
+pulumi stack init acme/myproject/dev
+```
+
+Create more tokens with `./bin/stewrd token create -user bob -name laptop`.
+Tokens are stored as SHA-256 hashes.
+
+| Env / flag | Default | Meaning |
+|---|---|---|
+| `STEWRD_ADDR` / `-addr` (or `PORT`) | `:8080` | listen address |
+| `STEWRD_DATA_DIR` / `-data` | `./data` | SQLite DB (`pulumi.db`) and generated `master.key` |
+| `STEWRD_MASTER_KEY` | (generated file) | base64 32-byte master key; takes precedence over `master.key` |
+| `STEWRD_USER` / `-user` | `admin` | login for the bootstrap token |
+| `STEWRD_BOOTSTRAP_TOKEN` | — | seed a known token instead of generating one (handy for CI) |
+| `STEWRD_ORGS` / `-orgs` | — | comma-separated orgs every user belongs to (plus their personal org) |
+| `STEWRD_DEFAULT_ORG` / `-default-org` | user login | org used when a stack name has no org |
+
+**Back up `master.key`** (or manage `STEWRD_MASTER_KEY` yourself). Without it, every secret in every
+stack is unrecoverable.
+
+## Web console
+
+The server also has a small read-only web console at its root URL (`http://localhost:8080/`).
+Sign in with an access token. It shows:
+
+- **Stacks**: every stack in your orgs, with the last update's status, its age and the resource
+  count. You can filter by name.
+- **Stack overview**: the last update, resource count and version, outputs (secrets masked), tags,
+  and recent updates.
+- **Resources**: the parent/child resource tree, with each resource's health (ok, failed,
+  interrupted, pending delete, tainted) and its last change (for example "updated in #3").
+  You can filter by type or by name/URN/ID, and click a resource to see its URN, ID, parent,
+  provider, dependencies, inputs and outputs.
+- **Updates**: history with change counts, and an update page with a timeline built from the
+  engine events (including errors), plus the outputs, config and resources at that version.
+- **Live view**: while an update or preview runs, its page streams progress over server-sent
+  events. Like the CLI, it shows a resource tree where each resource goes from "creating (5s)…" to
+  "created (5s)", plus the timeline as it happens. The page reloads with the final results when the
+  update completes. "Update in progress — watch live" on any stack page links to it.
+
+The console never decrypts secrets. It shows `[secret]` instead.
+
+Its paths match the links the CLI prints. Set this on the client:
+
+```sh
+export PULUMI_CONSOLE_DOMAIN=localhost:8080   # host[:port] of this server
+```
+
+With that set, the CLI's "View Live" links for updates and previews, and the URL column in
+`pulumi stack ls`, open the console. Disable the console with `-no-console` / `STEWRD_NO_CONSOLE=1`.
+
+## Test
+
+```sh
+go test ./...
+PORT=8080 scripts/e2e.sh   # fresh server and isolated PULUMI_HOME, driven by the real CLI
+```
+
+The e2e script covers: login/whoami, `config set --secret`, up, secret outputs, locking (409) and
+`pulumi cancel`, export/import, refresh, preview, tags, `stack ls --tag`, history,
+`export --version`, rename (secrets still decrypt), `rm` refused while resources exist, destroy, and
+`stack rm`, plus console sign-in, pages and secret masking. At the end it lists any routes the CLI called that the server doesn't handle.
+It was last run green against pulumi CLI v3.274.1.
+
+## How it works
+
+- `GET /api/capabilities` returns an empty list, so the CLI uses its simplest code paths: full
+  checkpoint `PATCH`es, no journaling, no delta checkpoints, no batch encryption, no begin-update.
+- Request and response types come from `github.com/pulumi/pulumi/sdk/v3/go/common/apitype`, so the
+  wire shapes match the CLI exactly.
+- Update lifecycle: `POST …/{update|preview|refresh|destroy}` creates the update, and
+  `POST …/update/{id}` takes the lock and returns a lease token. Then the CLI sends
+  `PATCH …/checkpoint`, `POST …/events/batch` and `POST …/renew_lease`, all authenticated with
+  `update-token <lease>`, and finishes with `POST …/complete`.
+- Things found while testing that `docs/findings.md` didn't predict:
+  - The CLI puts `update` in the URL kind segment for refresh, preview and import, so updates are
+    looked up by ID only.
+  - The preview phase of `pulumi up` is `POST …/update` with `options.dryRun=true`. It's recorded
+    as a preview, so it doesn't bump the stack version.
+  - The state stores the stack's name in `secrets_providers.state`, and the CLI uses it to call
+    `/decrypt`. A rename rewrites it in every stored checkpoint, otherwise `destroy` after a rename
+    fails with a 404.
+  - Cancelled and failed updates still take a version, as in Pulumi Cloud.
+- Unknown routes return 404 and are logged as `unhandled route`.
+
+## Not implemented (prototype limits)
+
+- Multi-user authorization beyond "every user belongs to every org in `STEWRD_ORGS`". There are no
+  teams or RBAC.
+- Console editing (it's read-only), `pulumi logs`, Deployments, ESC environments, policy packs, service-backed stack
+  config (`PUT …/config`), webhooks, and the registry.
+- Journaling and delta checkpoints are not supported. Batch encrypt isn't advertised either, but
+  both batch endpoints are implemented, and the CLI calls `batch-decrypt` regardless.
+- SQLite with a single writer. Postgres would be the next step for HA.
+- No TLS: put it behind a reverse proxy.
+- The API is private and unversioned on Pulumi's side, and new CLI versions may call new routes.
+  Pin the CLI version and re-run `scripts/e2e.sh` when upgrading.
+- Licensing: Pulumi sells a self-hosted Pulumi Cloud. Check its terms before commercial use.

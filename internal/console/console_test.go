@@ -1,0 +1,242 @@
+package console
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"stewrd/internal/store"
+)
+
+const checkpoint = `{"version":3,"deployment":{"manifest":{"time":"2026-01-01T00:00:00Z","magic":"","version":""},
+ "secrets_providers":{"type":"service","state":{"owner":"acme","project":"web","stack":"dev"}},
+ "resources":[
+  {"urn":"urn:pulumi:dev::web::pulumi:pulumi:Stack::web-dev","custom":false,"type":"pulumi:pulumi:Stack",
+   "outputs":{"url":"https://example.com","token":{"4dabf18193072939515e22adb298388d":"1b47061264138c4ac30d75fd1eb44270","ciphertext":"c2VjcmV0LWNpcGhlcnRleHQ="}}},
+  {"urn":"urn:pulumi:dev::web::random:index/randomPet:RandomPet::pet","custom":true,"id":"happy-cat",
+   "type":"random:index/randomPet:RandomPet","parent":"urn:pulumi:dev::web::pulumi:pulumi:Stack::web-dev",
+   "inputs":{"length":2},"outputs":{"id":"happy-cat","length":2}}
+ ]}}`
+
+func setup(t *testing.T) (*httptest.Server, *store.Store) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "c.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	if err := st.AddToken(ctx, "alice", "test", "tok-alice"); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []*store.Stack{
+		{ID: store.NewID(), Org: "acme", Project: "web", Name: "dev", DEK: []byte{1}},
+		{ID: store.NewID(), Org: "other", Project: "secret", Name: "prod", DEK: []byte{1}},
+	} {
+		if err := st.CreateStack(ctx, s, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dev, _ := st.GetStack(ctx, "acme", "web", "dev")
+	if _, err := st.ImportDeployment(ctx, dev.ID, []byte(checkpoint), 2); err != nil {
+		t.Fatal(err)
+	}
+	// A preview with a planned create.
+	pv := &store.Update{ID: "prev-1", StackID: dev.ID, Kind: "preview", Status: "not started", Program: []byte("{}")}
+	if err := st.CreateUpdate(ctx, pv); err != nil {
+		t.Fatal(err)
+	}
+	// Previews mark every step as a planning event.
+	ev := json.RawMessage(`{"sequence":1,"timestamp":1,"resOutputsEvent":{"planning":true,"metadata":{"op":"update",
+		"urn":"urn:pulumi:dev::web::random:index/randomId:RandomId::id","type":"random:index/randomId:RandomId",
+		"diffs":["byteLength"]}}}`)
+	if err := st.SaveEvents(ctx, pv.ID, []json.RawMessage{ev}, []int{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CompleteUpdate(ctx, pv, "succeeded", 0); err != nil {
+		t.Fatal(err)
+	}
+
+	orgs := func(login string) []string { return []string{login, "acme"} }
+	c, err := New(st, orgs, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(c.Handler())
+	t.Cleanup(srv.Close)
+	return srv, st
+}
+
+func client(t *testing.T) *http.Client {
+	jar, _ := cookiejar.New(nil)
+	return &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+func get(t *testing.T, c *http.Client, u string) (int, string) {
+	t.Helper()
+	resp, err := c.Get(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
+}
+
+func TestConsole(t *testing.T) {
+	srv, _ := setup(t)
+	c := client(t)
+
+	// Unauthenticated -> login redirect.
+	if code, _ := get(t, c, srv.URL+"/acme/web/dev"); code != http.StatusSeeOther {
+		t.Fatalf("unauthenticated: %d", code)
+	}
+
+	// Bad token.
+	resp, _ := c.PostForm(srv.URL+"/login", url.Values{"token": {"nope"}})
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("bad login: %d", resp.StatusCode)
+	}
+
+	// Open-redirect guard.
+	resp, _ = c.PostForm(srv.URL+"/login", url.Values{"token": {"tok-alice"}, "next": {"//evil.example"}})
+	if loc := resp.Header.Get("Location"); loc != "/" {
+		t.Fatalf("next not sanitised: %q", loc)
+	}
+
+	pages := map[string][]string{
+		"/":                             {"dev", "web"},
+		"/acme":                         {"dev"},
+		"/acme/web/dev":                 {"https://example.com", "[secret]"},
+		"/acme/web/dev/resources":       {"pet", "random:index/randomPet:RandomPet", "happy-cat"},
+		"/acme/web/dev/updates":         {"Import"},
+		"/acme/web/dev/updates/1":       {"Import #1", "pet"},
+		"/acme/web/dev/previews/prev-1": {"Preview", "id would be updated [diff: ~byteLength]"},
+		"/acme/web/dev/resources?urn=" + url.QueryEscape("urn:pulumi:dev::web::random:index/randomPet:RandomPet::pet"): {
+			"Outputs", "happy-cat", "Parent"},
+	}
+	for path, wants := range pages {
+		code, body := get(t, c, srv.URL+path)
+		if code != http.StatusOK {
+			t.Errorf("%s: status %d", path, code)
+			continue
+		}
+		for _, w := range wants {
+			if !strings.Contains(body, w) && !strings.Contains(body, strings.ReplaceAll(w, "/", "&#47;")) {
+				t.Errorf("%s: missing %q", path, w)
+			}
+		}
+		if strings.Contains(body, "c2VjcmV0LWNpcGhlcnRleHQ=") {
+			t.Errorf("%s: leaked ciphertext", path)
+		}
+	}
+
+	// Stacks in orgs the user doesn't belong to are invisible.
+	if code, _ := get(t, c, srv.URL+"/other/secret/prod"); code != http.StatusNotFound {
+		t.Errorf("foreign org stack: %d", code)
+	}
+	if _, body := get(t, c, srv.URL+"/"); strings.Contains(body, "secret/prod") || strings.Contains(body, ">prod<") {
+		t.Error("foreign org stack listed")
+	}
+
+	// Logout ends the session.
+	resp, _ = c.PostForm(srv.URL+"/logout", nil)
+	resp.Body.Close()
+	if code, _ := get(t, c, srv.URL+"/acme"); code != http.StatusSeeOther {
+		t.Errorf("after logout: %d", code)
+	}
+}
+
+func TestLiveStream(t *testing.T) {
+	srv, st := setup(t)
+	ctx := context.Background()
+	c := client(t)
+	resp, err := c.PostForm(srv.URL+"/login", url.Values{"token": {"tok-alice"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	dev, _ := st.GetStack(ctx, "acme", "web", "dev")
+	u := &store.Update{ID: "live-1", StackID: dev.ID, Kind: "update", Status: "not started", Program: []byte("{}")}
+	if err := st.CreateUpdate(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	version, _, _, err := st.StartUpdate(ctx, dev.ID, u.ID, nil, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pre := json.RawMessage(`{"sequence":1,"timestamp":100,"resourcePreEvent":{"metadata":{"op":"create",
+		"urn":"urn:pulumi:dev::web::random:index/randomPet:RandomPet::pet2","type":"random:index/randomPet:RandomPet",
+		"new":{"parent":"urn:pulumi:dev::web::pulumi:pulumi:Stack::web-dev"}}}}`)
+	if err := st.SaveEvents(ctx, u.ID, []json.RawMessage{pre}, []int{1}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The page itself is in live mode.
+	_, body := get(t, c, fmt.Sprintf("%s/acme/web/dev/updates/%d", srv.URL, version))
+	if !strings.Contains(body, `id="live"`) || !strings.Contains(body, "/live") {
+		t.Fatal("running update page is not in live mode")
+	}
+
+	resp, err = c.Get(fmt.Sprintf("%s/acme/web/dev/updates/%d/live", srv.URL, version))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("content-type %q", ct)
+	}
+	events := make(chan string, 64)
+	go func() {
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			events <- sc.Text()
+		}
+		close(events)
+	}()
+	waitFor := func(prefix, contains string) {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case l, ok := <-events:
+				if !ok {
+					t.Fatalf("stream closed waiting for %q", prefix)
+				}
+				if strings.HasPrefix(l, prefix) && strings.Contains(l, contains) {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for %q %q", prefix, contains)
+			}
+		}
+	}
+	waitFor("event: step", "")
+	waitFor("data: ", `"label":"creating"`)
+
+	// New events arrive while the client is connected.
+	done := json.RawMessage(`{"sequence":2,"timestamp":102,"resOutputsEvent":{"metadata":{"op":"create",
+		"urn":"urn:pulumi:dev::web::random:index/randomPet:RandomPet::pet2","type":"random:index/randomPet:RandomPet"}}}`)
+	if err := st.SaveEvents(ctx, u.ID, []json.RawMessage{done}, []int{2}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("data: ", `"label":"created"`)
+
+	full, _ := st.GetUpdate(ctx, dev.ID, u.ID)
+	if err := st.CompleteUpdate(ctx, full, "succeeded", 3); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("event: done", "")
+}

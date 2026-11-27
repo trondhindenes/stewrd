@@ -1,0 +1,69 @@
+{{define "stackhead"}}
+<div class="crumbs"><a href="/{{.Stack.Org}}">{{.Stack.Org}}</a> / <span>{{.Stack.Project}}</span> /</div>
+<div class="stackhead">
+  <h1>{{.Stack.Name}}</h1>
+  {{if .Stack.Locked}}{{if .Stack.LiveURL}}<a class="badge running" href="{{.Stack.LiveURL}}"><span class="dot"></span>Update in progress — watch live</a>{{else}}<span class="badge running"><span class="dot"></span>Update in progress</span>{{end}}{{end}}
+  <code class="cli" title="Select this stack in the CLI">pulumi stack select {{.Stack.Org}}/{{.Stack.Project}}/{{.Stack.Name}}</code>
+</div>
+<nav class="tabs" aria-label="Stack">
+  <a href="{{.Stack.Path}}" {{if eq .Tab "overview"}}aria-current="page"{{end}}>Overview</a>
+  <a href="{{.Stack.Path}}/resources" {{if eq .Tab "resources"}}aria-current="page"{{end}}>Resources</a>
+  <a href="{{.Stack.Path}}/updates" {{if eq .Tab "updates"}}aria-current="page"{{end}}>Updates</a>
+</nav>
+{{end}}
+
+{{define "status"}}<span class="badge {{result .}}">{{if eq . "running"}}<span class="dot"></span>{{end}}{{.}}</span>{{end}}
+
+{{define "changes"}}{{range .}}{{if eq .Class "same"}}<span class="chg same">{{.N}} unchanged</span>{{else}}<span class="chg {{.Class}}" title="{{.N}} {{.Op}}">{{.Sym}}{{.N}}</span>{{end}}{{else}}<span class="muted">—</span>{{end}}{{end}}
+
+{{define "changeslong"}}{{range .}}<span class="chg {{.Class}}">{{if ne .Class "same"}}{{.Sym}}{{end}}{{.N}} {{.Op}}</span> {{else}}<span class="muted">no changes</span>{{end}}{{end}}
+
+{{define "kvtable"}}
+<table class="kv">
+  <tbody>
+  {{range .}}
+  <tr><th scope="row">{{.Key}}</th>
+      <td>{{if .Secret}}<span class="secret">[secret]</span>{{else if .Block}}<pre>{{.Value}}</pre>{{else}}<code>{{.Value}}</code>{{end}}</td></tr>
+  {{end}}
+  </tbody>
+</table>
+{{end}}
+
+{{define "updatetable"}}
+<table class="grid">
+  <thead><tr><th>#</th><th>Operation</th><th>Status</th><th>Changes</th><th>Message</th><th>Started</th><th>Duration</th></tr></thead>
+  <tbody>
+  {{range .Rows}}
+  <tr>
+    <td><a class="strong" href="{{$.Path}}/updates/{{.Version}}">#{{.Version}}</a></td>
+    <td>{{kindverb .Kind}}</td>
+    <td>{{template "status" .Status}}</td>
+    <td class="changes">{{template "changes" .Changes}}</td>
+    <td class="msg">{{.Message}}{{with .Trigger}}<span class="muted"> {{.}}</span>{{end}}</td>
+    <td title="{{abstime .StartTime}}">{{ago .StartTime}}</td>
+    <td>{{duration .StartTime .EndTime}}</td>
+  </tr>
+  {{end}}
+  </tbody>
+</table>
+{{end}}
+
+{{define "resourcetable"}}
+<table class="grid resources">
+  <thead><tr><th>Name</th><th>Type</th><th>Status</th><th>{{if $.Link}}Last change{{else}}This update{{end}}</th><th>ID</th></tr></thead>
+  <tbody>
+  {{range .Rows}}
+  <tr class="{{if .Provider}}provider{{end}}{{if and $.Sel (eq .URN $.Sel)}} selected{{end}}"{{if and $.Sel (eq .URN $.Sel)}} aria-current="true"{{end}}>
+    <td style="{{if $.Flat}}{{pad 0}}{{else}}{{pad .Depth}}{{end}}">
+      {{if $.Link}}<a class="strong" href="{{$.Link}}?urn={{.URN}}">{{.Name}}</a>{{else}}<span class="strong">{{.Name}}</span>{{end}}
+      {{if .Protect}}<span class="tag" title="Protected from deletion">protected</span>{{end}}
+    </td>
+    <td><code class="type">{{.Type}}</code></td>
+    <td><span class="status {{.HealthClass}}">{{.Health}}</span></td>
+    <td class="change"><span class="chgtxt {{.ChangeClass}}">{{.Change}}</span>{{if and $.Path .ChangeVersion}} <a class="muted" href="{{$.Path}}/updates/{{.ChangeVersion}}">#{{.ChangeVersion}}</a>{{end}}</td>
+    <td class="id"><code>{{.ID}}</code></td>
+  </tr>
+  {{end}}
+  </tbody>
+</table>
+{{end}}

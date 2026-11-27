@@ -1,0 +1,7 @@
+{{define "content"}}
+{{template "stackhead" .}}
+<section class="panel">
+  {{if .Updates}}{{template "updatetable" dict "Rows" .Updates "Path" .Stack.Path}}
+  {{else}}<p class="muted">No updates yet.</p>{{end}}
+</section>
+{{end}}

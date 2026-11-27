@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# End-to-end test: starts a fresh server and drives it with the real pulumi CLI.
+# Uses an isolated PULUMI_HOME, so your normal `pulumi login` is untouched.
+#
+#   PORT=8080 scripts/e2e.sh
+#
+# Needs: go, pulumi (YAML runtime is built in; the random provider is downloaded on first run).
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+PORT=${PORT:-8080}
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/stewrd-e2e.XXXXXX")
+TOKEN=e2e-token
+URL=http://127.0.0.1:$PORT
+STACK=acme/demo/dev
+
+pass() { printf '  \033[32mok\033[0m  %s\n' "$*"; }
+fail() { printf '  \033[31mFAIL\033[0m %s\n' "$*"; echo "server log: $WORK/server.log"; exit 1; }
+step() { printf '\n== %s\n' "$*"; }
+
+cd "$ROOT"
+go build -o "$WORK/stewrd" ./cmd/stewrd
+
+STEWRD_DATA_DIR=$WORK/data STEWRD_BOOTSTRAP_TOKEN=$TOKEN STEWRD_USER=tester STEWRD_ORGS=acme \
+  "$WORK/stewrd" serve -addr "127.0.0.1:$PORT" >"$WORK/server.log" 2>&1 &
+SERVER_PID=$!
+trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+for _ in $(seq 50); do curl -sf "$URL/api/capabilities" >/dev/null && break; sleep 0.1; done
+
+export PULUMI_HOME=${PULUMI_E2E_HOME:-$WORK/pulumi-home}
+export PULUMI_ACCESS_TOKEN=$TOKEN PULUMI_SKIP_UPDATE_CHECK=true
+mkdir -p "$PULUMI_HOME"
+
+step login
+pulumi login "$URL" >/dev/null
+pulumi whoami | grep -qx tester && pass "whoami = tester" || fail whoami
+
+mkdir -p "$WORK/proj" && cd "$WORK/proj"
+cat >Pulumi.yaml <<'EOF'
+name: demo
+runtime: yaml
+config:
+  mySecret:
+    type: string
+resources:
+  pet:
+    type: random:RandomPet
+  pw:
+    type: random:RandomPassword
+    properties:
+      length: 16
+outputs:
+  petName: ${pet.id}
+  password: ${pw.result}
+  mySecret: ${mySecret}
+EOF
+
+step "stack init + secret config"
+pulumi stack init "$STACK" >/dev/null
+pulumi config set --secret mySecret hunter2
+grep -q 'secure:' Pulumi.dev.yaml && pass "config stored as ciphertext" || fail "no secure: in Pulumi.dev.yaml"
+[ "$(pulumi config get mySecret)" = hunter2 ] && pass "config decrypts" || fail "config get"
+
+step "up"
+pulumi up --yes >/dev/null
+[ "$(pulumi stack output mySecret --show-secrets)" = hunter2 ] && pass "secret output round-trips" || fail "secret output"
+PET=$(pulumi stack output petName)
+[ -n "$PET" ] && pass "petName = $PET" || fail petName
+
+step "lock: concurrent update is rejected"
+# Hold the lock with a raw API call, then check that the CLI is refused.
+UID_=$(curl -sf -H "Authorization: token $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"demo","runtime":"yaml"}' "$URL/api/stacks/$STACK/update" | sed -E 's/.*"updateID":"([^"]+)".*/\1/')
+LEASE=$(curl -sf -H "Authorization: token $TOKEN" -d '{}' "$URL/api/stacks/$STACK/update/$UID_" |
+  sed -E 's/.*"token":"([^"]+)".*/\1/')
+if pulumi up --yes >"$WORK/locked.out" 2>&1; then fail "update ran while locked"; fi
+grep -q 'Another update is currently in progress' "$WORK/locked.out" && pass "409 while locked" || fail "unexpected: $(cat "$WORK/locked.out")"
+pulumi cancel --yes >/dev/null && pass "pulumi cancel released the lock" || fail cancel
+# The cancelled update's lease is now dead.
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: update-token $LEASE" -d '{"status":"succeeded"}' \
+  "$URL/api/stacks/$STACK/update/$UID_/complete")
+[[ "$code" = 401 || "$code" = 409 ]] && pass "cancelled lease cannot complete ($code)" || fail "complete after cancel returned $code"
+
+step "export / import"
+pulumi stack export --file s.json
+grep -q '"type": "service"' s.json && pass "state uses service secrets provider" || fail "secrets provider"
+pulumi stack import --file s.json >/dev/null && pass import || fail import
+
+step "refresh / preview"
+pulumi refresh --yes >/dev/null && pass refresh || fail refresh
+pulumi preview --expect-no-changes >/dev/null && pass "preview: no changes" || fail preview
+
+step "tags / ls / history"
+pulumi stack tag set owner tester
+pulumi stack tag get owner | grep -qx tester && pass "tag set/get" || fail tags
+pulumi stack ls | grep -q 'acme/dev' && pass "stack ls" || fail "stack ls"
+pulumi stack ls --tag owner=tester | grep -q 'acme/dev' && pass "stack ls --tag" || fail "stack ls --tag"
+HIST=$(pulumi stack history --json)
+n=$(echo "$HIST" | grep -c '"kind"' || true)
+[ "$n" = 4 ] && pass "history has 4 entries (update, cancelled, import, refresh)" || fail "history entries: $n"
+pulumi stack export --version 1 | grep -q "$PET" && pass "export --version 1" || fail "export by version"
+
+step "rename (secrets survive)"
+pulumi stack rename acme/demo/prod >/dev/null
+[ "$(pulumi config get mySecret)" = hunter2 ] && pass "secret readable after rename" || fail "rename secret"
+
+step "web console"
+JAR=$WORK/cookies.txt
+code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/acme/demo/prod")
+[ "$code" = 303 ] && pass "console requires sign-in" || fail "console unauthenticated got $code"
+curl -s -c "$JAR" -o /dev/null --data-urlencode "token=$TOKEN" "$URL/login"
+for p in / /acme/demo/prod /acme/demo/prod/resources /acme/demo/prod/updates /acme/demo/prod/updates/1; do
+  code=$(curl -s -b "$JAR" -o "$WORK/page.html" -w '%{http_code}' "$URL$p")
+  [ "$code" = 200 ] || fail "console $p -> $code"
+done
+pass "console pages render"
+curl -s -b "$JAR" "$URL/acme/demo/prod/resources" | grep -q "$PET" && pass "console lists resources" || fail "console resources"
+if curl -s -b "$JAR" "$URL/acme/demo/prod" | grep -q hunter2; then fail "console leaked a secret"; else pass "console masks secrets"; fi
+
+step "destroy / rm"
+if pulumi stack rm --yes >/dev/null 2>&1; then fail "rm with resources succeeded"; else pass "rm refused while resources exist"; fi
+pulumi destroy --yes >/dev/null && pass destroy || fail destroy
+pulumi stack rm --yes >/dev/null && pass "stack rm" || fail "stack rm"
+
+step "auth"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: token wrong' "$URL/api/user")
+[ "$code" = 401 ] && pass "bad token -> 401" || fail "bad token got $code"
+
+step "unhandled routes the CLI called"
+grep 'unhandled route' "$WORK/server.log" | sed -E 's/.*method=([A-Z]+) path=([^ ]+).*/  \1 \2/' | sort -u || true
+
+printf '\nall checks passed (work dir: %s)\n' "$WORK"

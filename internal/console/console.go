@@ -1,0 +1,499 @@
+// Package console serves a small read-only web console: stacks, their resources, outputs and
+// update history. Paths mirror the links the pulumi CLI prints ("View in browser"), i.e.
+// /{org}/{project}/{stack} and /{org}/{project}/{stack}/updates/{version}, so setting
+// PULUMI_CONSOLE_DOMAIN=<this host> on the client makes those links open here.
+package console
+
+import (
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html/template"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/pulumi/pulumi/sdk/v3/go/common/apitype"
+
+	"stewrd/internal/store"
+)
+
+//go:embed templates/*.html
+var templateFS embed.FS
+
+//go:embed static/*
+var staticFS embed.FS
+
+const (
+	cookieName = "stewrd_session"
+	sessionTTL = 12 * time.Hour
+)
+
+type Console struct {
+	store   *store.Store
+	orgsFor func(login string) []string
+	log     *slog.Logger
+	pages   map[string]*template.Template
+}
+
+func New(st *store.Store, orgsFor func(string) []string, log *slog.Logger) (*Console, error) {
+	c := &Console{store: st, orgsFor: orgsFor, log: log, pages: map[string]*template.Template{}}
+	for _, page := range []string{"login", "stacks", "overview", "resources", "updates", "update"} {
+		t, err := template.New("layout.html").Funcs(funcs).ParseFS(templateFS,
+			"templates/layout.html", "templates/partials.html", "templates/"+page+".html")
+		if err != nil {
+			return nil, fmt.Errorf("parsing %s template: %w", page, err)
+		}
+		c.pages[page] = t
+	}
+	return c, nil
+}
+
+func (c *Console) Handler() http.Handler {
+	mux := http.NewServeMux()
+	static, _ := fs.Sub(staticFS, "static")
+	mux.Handle("GET /static/{file}", http.StripPrefix("/static/", http.FileServerFS(static)))
+	mux.HandleFunc("GET /login", c.loginPage)
+	mux.HandleFunc("POST /login", c.login)
+	mux.HandleFunc("POST /logout", c.logout)
+	mux.HandleFunc("GET /{$}", c.auth(c.stacks))
+	mux.HandleFunc("GET /{org}", c.auth(c.stacks))
+	mux.HandleFunc("GET /{org}/{project}/{stack}", c.auth(c.withStack(c.overview)))
+	mux.HandleFunc("GET /{org}/{project}/{stack}/resources", c.auth(c.withStack(c.resources)))
+	mux.HandleFunc("GET /{org}/{project}/{stack}/updates", c.auth(c.withStack(c.updates)))
+	mux.HandleFunc("GET /{org}/{project}/{stack}/updates/{version}", c.auth(c.withStack(c.update)))
+	mux.HandleFunc("GET /{org}/{project}/{stack}/previews/{updateID}", c.auth(c.withStack(c.preview)))
+	mux.HandleFunc("GET /{org}/{project}/{stack}/updates/{version}/live", c.auth(c.withStack(c.liveByVersion)))
+	mux.HandleFunc("GET /{org}/{project}/{stack}/previews/{updateID}/live", c.auth(c.withStack(c.liveByID)))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		c.notFound(w, r, "Page not found")
+	})
+	return securityHeaders(mux)
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "same-origin")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// ---- auth ----
+
+type viewer struct {
+	Login string
+	Orgs  []string
+}
+
+func (v viewer) memberOf(org string) bool {
+	for _, o := range v.Orgs {
+		if o == org {
+			return true
+		}
+	}
+	return false
+}
+
+type ctxHandler func(w http.ResponseWriter, r *http.Request, v viewer)
+
+func (c *Console) auth(h ctxHandler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ck, err := r.Cookie(cookieName)
+		if err == nil {
+			if login, err := c.store.LookupSession(r.Context(), ck.Value); err == nil {
+				h(w, r, viewer{Login: login, Orgs: c.orgsFor(login)})
+				return
+			}
+		}
+		http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
+	}
+}
+
+func safeNext(next string) string {
+	if !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") || strings.HasPrefix(next, "/\\") {
+		return "/"
+	}
+	return next
+}
+
+func (c *Console) loginPage(w http.ResponseWriter, r *http.Request) {
+	c.render(w, http.StatusOK, "login", map[string]any{"Next": safeNext(r.URL.Query().Get("next"))})
+}
+
+func (c *Console) login(w http.ResponseWriter, r *http.Request) {
+	next := safeNext(r.FormValue("next"))
+	tok := strings.TrimSpace(r.FormValue("token"))
+	login, _, err := c.store.LookupToken(r.Context(), tok)
+	if tok == "" || err != nil {
+		c.render(w, http.StatusUnauthorized, "login", map[string]any{"Next": next, "Error": "That access token isn't valid."})
+		return
+	}
+	sid, err := c.store.CreateSession(r.Context(), login, sessionTTL)
+	if err != nil {
+		c.serverError(w, err)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: cookieName, Value: sid, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https", MaxAge: int(sessionTTL.Seconds()),
+	})
+	http.Redirect(w, r, next, http.StatusSeeOther)
+}
+
+func (c *Console) logout(w http.ResponseWriter, r *http.Request) {
+	if ck, err := r.Cookie(cookieName); err == nil {
+		_ = c.store.DeleteSession(r.Context(), ck.Value)
+	}
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+// ---- rendering ----
+
+func (c *Console) render(w http.ResponseWriter, status int, page string, data map[string]any) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	if err := c.pages[page].ExecuteTemplate(w, "layout.html", data); err != nil {
+		c.log.Error("rendering console page", "page", page, "err", err)
+	}
+}
+
+func (c *Console) notFound(w http.ResponseWriter, r *http.Request, msg string) {
+	c.log.Warn("console 404", "path", r.URL.Path, "reason", msg)
+	c.render(w, http.StatusNotFound, "stacks", map[string]any{"NotFound": msg})
+}
+
+func (c *Console) serverError(w http.ResponseWriter, err error) {
+	c.log.Error("console error", "err", err)
+	http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+}
+
+// ---- stacks list ----
+
+type stackRow struct {
+	Org, Project, Name string
+	Path               string
+	LastUpdate         *int64
+	ResourceCount      *int
+	LastKind           string
+	LastStatus         string
+	Locked             bool
+	Tags               map[string]string
+}
+
+func (c *Console) stacks(w http.ResponseWriter, r *http.Request, v viewer) {
+	org := r.PathValue("org")
+	if org != "" && !v.memberOf(org) {
+		c.notFound(w, r, fmt.Sprintf("Organization %q not found", org))
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	items, err := c.store.ListStacks(r.Context(), store.StackListFilter{Orgs: v.Orgs, Org: org})
+	if err != nil {
+		c.serverError(w, err)
+		return
+	}
+	var rows []stackRow
+	projects := map[string]bool{}
+	for _, it := range items {
+		full := it.Org + "/" + it.Project + "/" + it.Name
+		if q != "" && !strings.Contains(strings.ToLower(full), strings.ToLower(q)) {
+			continue
+		}
+		projects[it.Org+"/"+it.Project] = true
+		rows = append(rows, stackRow{
+			Org: it.Org, Project: it.Project, Name: it.Name, Path: "/" + full,
+			LastUpdate: it.LastUpdate, ResourceCount: it.ResourceCount,
+			LastKind: it.LastKind, LastStatus: it.LastStatus, Locked: it.ActiveUpdate != "", Tags: it.Tags,
+		})
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		a, b := rows[i].LastUpdate, rows[j].LastUpdate
+		if (a == nil) != (b == nil) {
+			return a != nil
+		}
+		if a != nil && *a != *b {
+			return *a > *b
+		}
+		return rows[i].Path < rows[j].Path
+	})
+	c.render(w, http.StatusOK, "stacks", map[string]any{
+		"Viewer": v, "Org": org, "Query": q, "Stacks": rows, "ProjectCount": len(projects),
+		"Title": "Stacks",
+	})
+}
+
+// ---- stack pages ----
+
+type stackCtx struct {
+	*store.Stack
+	Path   string
+	Locked bool
+	// LiveURL links to the running update's page, when there is one.
+	LiveURL string
+}
+
+type stackHandler func(w http.ResponseWriter, r *http.Request, v viewer, st stackCtx)
+
+func (c *Console) withStack(h stackHandler) ctxHandler {
+	return func(w http.ResponseWriter, r *http.Request, v viewer) {
+		org, project, name := r.PathValue("org"), r.PathValue("project"), r.PathValue("stack")
+		if !v.memberOf(org) {
+			c.notFound(w, r, fmt.Sprintf("Stack %s/%s/%s not found", org, project, name))
+			return
+		}
+		st, err := c.store.GetStack(r.Context(), org, project, name)
+		if errors.Is(err, store.ErrNotFound) {
+			c.notFound(w, r, fmt.Sprintf("Stack %s/%s/%s not found", org, project, name))
+			return
+		}
+		if err != nil {
+			c.serverError(w, err)
+			return
+		}
+		sc := stackCtx{Stack: st, Path: "/" + org + "/" + project + "/" + name}
+		if st.ActiveUpdate != "" {
+			if u, err := c.store.GetUpdate(r.Context(), st.ID, st.ActiveUpdate); err == nil &&
+				u.Status == "running" && u.LeaseExpires > time.Now().Unix() {
+				sc.Locked = true
+				if u.Kind == "preview" {
+					sc.LiveURL = sc.Path + "/previews/" + u.ID
+				} else {
+					sc.LiveURL = fmt.Sprintf("%s/updates/%d", sc.Path, u.Version)
+				}
+			}
+		}
+		h(w, r, v, sc)
+	}
+}
+
+func (c *Console) basePage(v viewer, st stackCtx, tab string) map[string]any {
+	return map[string]any{"Viewer": v, "Org": st.Org, "Stack": st, "Tab": tab, "Title": st.Name + " · " + st.Project}
+}
+
+// loadState returns the deployment at version (<0 = latest) and the update that produced it.
+func (c *Console) loadState(r *http.Request, st stackCtx, version int) (*apitype.DeploymentV3, error) {
+	b, _, err := c.store.LatestCheckpoint(r.Context(), st.ID, version)
+	if errors.Is(err, store.ErrNotFound) {
+		return &apitype.DeploymentV3{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var ud apitype.UntypedDeployment
+	if err := json.Unmarshal(b, &ud); err != nil {
+		return nil, err
+	}
+	var dep apitype.DeploymentV3
+	if len(ud.Deployment) > 0 {
+		if err := json.Unmarshal(ud.Deployment, &dep); err != nil {
+			return nil, err
+		}
+	}
+	return &dep, nil
+}
+
+func (c *Console) overview(w http.ResponseWriter, r *http.Request, v viewer, st stackCtx) {
+	dep, err := c.loadState(r, st, st.Version)
+	if err != nil {
+		c.serverError(w, err)
+		return
+	}
+	ups, err := c.store.History(r.Context(), st.ID, 5, 0)
+	if err != nil {
+		c.serverError(w, err)
+		return
+	}
+	data := c.basePage(v, st, "overview")
+	data["Outputs"] = stackOutputs(dep)
+	data["ResourceCount"] = len(dep.Resources)
+	data["Updates"] = updateRows(ups)
+	data["Tags"] = sortedTags(st.Tags)
+	if len(ups) > 0 {
+		data["Last"] = updateRows(ups[:1])[0]
+	}
+	c.render(w, http.StatusOK, "overview", data)
+}
+
+func (c *Console) resources(w http.ResponseWriter, r *http.Request, v viewer, st stackCtx) {
+	dep, err := c.loadState(r, st, st.Version)
+	if err != nil {
+		c.serverError(w, err)
+		return
+	}
+	ops, err := c.lastOps(r, st)
+	if err != nil {
+		c.serverError(w, err)
+		return
+	}
+	rows := resourceRows(dep, ops)
+	typeFilter := r.URL.Query().Get("type")
+	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	types := map[string]int{}
+	var shown []resourceRow
+	for _, row := range rows {
+		types[row.Type]++
+		if typeFilter != "" && row.Type != typeFilter {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(row.URN+" "+row.ID), q) {
+			continue
+		}
+		shown = append(shown, row)
+	}
+	typeList := make([]string, 0, len(types))
+	for t := range types {
+		typeList = append(typeList, t)
+	}
+	sort.Strings(typeList)
+
+	data := c.basePage(v, st, "resources")
+	data["Resources"] = shown
+	data["Total"] = len(rows)
+	data["Types"] = typeList
+	data["TypeFilter"] = typeFilter
+	data["Query"] = r.URL.Query().Get("q")
+	data["Flat"] = typeFilter != "" || q != ""
+	if urn := r.URL.Query().Get("urn"); urn != "" {
+		data["SelectedURN"] = urn
+		for _, res := range dep.Resources {
+			if string(res.URN) == urn {
+				data["Selected"] = resourceDetail(res, ops[urn])
+			}
+		}
+		if data["Selected"] == nil {
+			data["SelectedMissing"] = urn
+		}
+	}
+	c.render(w, http.StatusOK, "resources", data)
+}
+
+func (c *Console) updates(w http.ResponseWriter, r *http.Request, v viewer, st stackCtx) {
+	ups, err := c.store.History(r.Context(), st.ID, 0, 0)
+	if err != nil {
+		c.serverError(w, err)
+		return
+	}
+	data := c.basePage(v, st, "updates")
+	data["Updates"] = updateRows(ups)
+	c.render(w, http.StatusOK, "updates", data)
+}
+
+func (c *Console) update(w http.ResponseWriter, r *http.Request, v viewer, st stackCtx) {
+	version, err := strconv.Atoi(r.PathValue("version"))
+	if err != nil {
+		c.notFound(w, r, "Update not found")
+		return
+	}
+	u, err := c.store.UpdateByVersion(r.Context(), st.ID, version)
+	if errors.Is(err, store.ErrNotFound) {
+		c.notFound(w, r, fmt.Sprintf("Update %d not found for %s", version, st.Path[1:]))
+		return
+	}
+	if err != nil {
+		c.serverError(w, err)
+		return
+	}
+	c.renderUpdate(w, r, v, st, u)
+}
+
+// preview serves the "View Live" link the CLI prints for previews (…/previews/{updateID}).
+func (c *Console) preview(w http.ResponseWriter, r *http.Request, v viewer, st stackCtx) {
+	u, err := c.store.GetUpdate(r.Context(), st.ID, r.PathValue("updateID"))
+	if errors.Is(err, store.ErrNotFound) || (err == nil && u.Kind != "preview") {
+		c.notFound(w, r, "Preview not found")
+		return
+	}
+	if err != nil {
+		c.serverError(w, err)
+		return
+	}
+	c.renderUpdate(w, r, v, st, u)
+}
+
+func (c *Console) renderUpdate(w http.ResponseWriter, r *http.Request, v viewer, st stackCtx, u *store.Update) {
+	preview := u.Kind == "preview"
+	events, err := c.store.Events(r.Context(), u.ID)
+	if err != nil {
+		c.serverError(w, err)
+		return
+	}
+	var prog apitype.UpdateProgramRequest
+	_ = json.Unmarshal(u.Program, &prog)
+
+	data := c.basePage(v, st, "updates")
+	data["Update"] = updateRows([]*store.Update{u})[0]
+	data["IsPreview"] = preview
+	// While the update runs, the page streams progress instead of showing the stored timeline.
+	if !terminal(u.Status) {
+		data["Live"] = true
+		data["LiveStatus"] = liveStatus(u)
+		if preview {
+			data["StreamURL"] = st.Path + "/previews/" + u.ID + "/live"
+		} else {
+			data["StreamURL"] = fmt.Sprintf("%s/updates/%d/live", st.Path, u.Version)
+		}
+		data["StartTime"] = u.StartTime
+		if data["StartTime"] == int64(0) {
+			data["StartTime"] = u.Created
+		}
+	}
+	data["Log"] = logLines(events, preview, u.StartTime)
+	data["Config"] = configRows(prog.Config)
+	data["Environment"] = sortedTags(prog.Metadata.Environment)
+	if preview {
+		data["Title"] = "Preview · " + st.Name
+	} else {
+		dep, err := c.loadState(r, st, u.Version)
+		if err != nil {
+			c.serverError(w, err)
+			return
+		}
+		data["Outputs"] = stackOutputs(dep)
+		data["Resources"] = resourceRows(dep, opsFromEvents(events))
+		data["Title"] = fmt.Sprintf("Update #%d · %s", u.Version, st.Name)
+	}
+	c.render(w, http.StatusOK, "update", data)
+}
+
+// lastOps returns, per URN, the most recent real change (anything but "same") across the last
+// historyDepth updates, with the version that made it. A failure in the latest update wins, so
+// the resource shows as failed until a later update succeeds for it.
+func (c *Console) lastOps(r *http.Request, st stackCtx) (map[string]resourceOp, error) {
+	const historyDepth = 50
+	ups, err := c.store.History(r.Context(), st.ID, historyDepth, 0)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]resourceOp{}
+	for i, u := range ups {
+		events, err := c.store.Events(r.Context(), u.ID)
+		if err != nil {
+			return nil, err
+		}
+		for urn, op := range opsFromEvents(events) {
+			if _, seen := out[urn]; seen {
+				continue
+			}
+			if op.Failed && i > 0 {
+				continue // an older failure was superseded by later updates
+			}
+			if op.Op == "same" && !op.Failed {
+				continue
+			}
+			op.Version = u.Version
+			out[urn] = op
+		}
+	}
+	return out, nil
+}

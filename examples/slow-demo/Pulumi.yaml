@@ -1,0 +1,66 @@
+name: slow-demo
+description: Local-only stack whose resources take a few seconds each, for watching the console's live update view.
+runtime: yaml
+
+config:
+  # Seconds each step sleeps. Change it (or `build`'s message) and `pulumi up` to see replacements.
+  stepSeconds:
+    type: integer
+    default: 4
+
+resources:
+  # "Infrastructure" made of local shell commands that just sleep and echo.
+  network:
+    type: command:local:Command
+    properties:
+      create: sleep ${stepSeconds} && echo "network ready"
+      delete: sleep 1
+
+  database:
+    type: command:local:Command
+    properties:
+      create: sleep ${stepSeconds} && echo "database ready"
+      delete: sleep 2
+    options:
+      parent: ${network}
+
+  cache:
+    type: command:local:Command
+    properties:
+      create: sleep ${stepSeconds} && echo "cache ready"
+      delete: sleep 1
+    options:
+      parent: ${network}
+
+  build:
+    type: command:local:Command
+    properties:
+      create: sleep ${stepSeconds} && echo "build 1 complete"
+      triggers:
+        - ${stepSeconds}
+
+  app:
+    type: command:local:Command
+    properties:
+      create: sleep ${stepSeconds} && echo "app deployed"
+      delete: sleep 1
+      triggers:
+        - ${build.stdout}
+    options:
+      dependsOn:
+        - ${database}
+        - ${cache}
+        - ${build}
+
+  appSecret:
+    type: random:RandomPassword
+    properties:
+      length: 24
+    options:
+      dependsOn:
+        - ${app}
+
+outputs:
+  app: ${app.stdout}
+  database: ${database.stdout}
+  secret: ${appSecret.result}

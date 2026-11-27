@@ -1,0 +1,53 @@
+{{define "content"}}
+{{template "stackhead" .}}
+<div class="toolbar">
+  <form method="get" class="filters">
+    <input type="search" name="q" value="{{.Query}}" placeholder="Search name, URN or ID…" aria-label="Search resources">
+    <select name="type" aria-label="Filter by type">
+      <option value="">All types</option>
+      {{range .Types}}<option value="{{.}}" {{if eq . $.TypeFilter}}selected{{end}}>{{.}}</option>{{end}}
+    </select>
+    <button type="submit">Filter</button>
+    {{if or .Query .TypeFilter}}<a href="{{.Stack.Path}}/resources">Clear</a>{{end}}
+  </form>
+  <span class="muted">{{len .Resources}} of {{.Total}} resources</span>
+</div>
+
+<div class="split{{if or .Selected .SelectedMissing}} with-detail{{end}}">
+  <div>
+    {{if .Resources}}
+    {{template "resourcetable" dict "Rows" .Resources "Flat" .Flat "Link" (printf "%s/resources" .Stack.Path) "Path" .Stack.Path "Sel" .SelectedURN}}
+    {{else}}<section class="empty"><p>{{if .Total}}No resources match this filter.{{else}}This stack has no resources yet.{{end}}</p></section>{{end}}
+  </div>
+
+  {{with .Selected}}
+  <aside class="panel detail" aria-label="Resource details">
+    <div class="detailhead">
+      <h2>{{.Name}}</h2>
+      <a class="close" href="{{$.Stack.Path}}/resources" aria-label="Close details">×</a>
+    </div>
+    <p><code class="type">{{.Type}}</code></p>
+    <p><span class="status {{.HealthClass}}">{{.Health}}</span>
+      {{if .ChangeVersion}}<span class="muted"> · last {{.Change}} in <a href="{{$.Stack.Path}}/updates/{{.ChangeVersion}}">#{{.ChangeVersion}}</a></span>{{end}}
+      {{if .Protect}}<span class="tag">protected</span>{{end}}{{if .External}}<span class="tag">external</span>{{end}}</p>
+    <dl class="meta">
+      <dt>URN</dt><dd><code class="wrap">{{.URN}}</code></dd>
+      {{with .ID}}<dt>ID</dt><dd><code class="wrap">{{.}}</code></dd>{{end}}
+      {{with .Parent}}<dt>Parent</dt><dd><a href="{{$.Stack.Path}}/resources?urn={{.}}"><code class="wrap">{{.}}</code></a></dd>{{end}}
+      {{with .ProviderRef}}<dt>Provider</dt><dd><code class="wrap">{{.}}</code></dd>{{end}}
+      {{with .Created}}<dt>Created</dt><dd>{{.}}</dd>{{end}}
+      {{with .Modified}}<dt>Modified</dt><dd>{{.}}</dd>{{end}}
+    </dl>
+    {{with .InitErrors}}<h3>Init errors</h3>{{range .}}<pre class="error">{{.}}</pre>{{end}}{{end}}
+    {{with .Dependencies}}<h3>Depends on</h3><ul class="deps">{{range .}}<li><a href="{{$.Stack.Path}}/resources?urn={{.}}">{{.}}</a></li>{{end}}</ul>{{end}}
+    <h3>Outputs</h3>
+    {{if .Outputs}}{{template "kvtable" .Outputs}}{{else}}<p class="muted">None.</p>{{end}}
+    <h3>Inputs</h3>
+    {{if .Inputs}}{{template "kvtable" .Inputs}}{{else}}<p class="muted">None.</p>{{end}}
+  </aside>
+  {{end}}
+  {{with .SelectedMissing}}
+  <aside class="panel detail"><p>Resource <code class="wrap">{{.}}</code> is not in the current state.</p></aside>
+  {{end}}
+</div>
+{{end}}

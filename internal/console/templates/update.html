@@ -1,0 +1,80 @@
+{{define "content"}}
+{{template "stackhead" .}}
+{{with .Update}}
+<div class="updatehead">
+  <h2>{{if $.IsPreview}}Preview{{else}}{{kindverb .Kind}} #{{.Version}}{{end}}
+    {{if $.Live}}<span id="live-status">{{template "status" $.LiveStatus}}</span>{{else}}{{template "status" .Status}}{{end}}</h2>
+  <p class="muted">
+    {{with .Message}}“{{.}}” · {{end}}started <span title="{{abstime .StartTime}}">{{ago .StartTime}}</span>
+    {{if $.Live}}· <span id="live-elapsed">running</span>{{else}}· took {{duration .StartTime .EndTime}}{{end}}{{with .Trigger}} · {{.}}{{end}}
+  </p>
+  {{if $.Live}}<div class="changes big" id="live-counts"></div>
+  {{else}}<div class="changes big">{{template "changeslong" .Changes}}</div>{{end}}
+</div>
+{{end}}
+
+{{if .Live}}
+<div id="live" data-stream="{{.StreamURL}}" data-start="{{.StartTime}}" data-preview="{{.IsPreview}}">
+  <section class="panel">
+    <h2>Progress <span class="livetag" id="live-conn"><span class="dot"></span>live</span></h2>
+    <table class="grid progress">
+      <thead><tr><th class="sym"></th><th>Type</th><th>Name</th><th>Status</th></tr></thead>
+      <tbody id="live-steps"><tr class="placeholder"><td colspan="4" class="muted">Waiting for the engine…</td></tr></tbody>
+    </table>
+  </section>
+  <section class="panel">
+    <h2>Timeline</h2>
+    <ol class="log" id="live-log"></ol>
+  </section>
+  <noscript><p class="muted">Live progress needs JavaScript. Reload the page to see the latest state.</p></noscript>
+</div>
+<script src="/static/live.js" defer></script>
+{{else}}
+<section class="panel">
+  <h2>Timeline</h2>
+  {{if .Log}}
+  <ol class="log">
+    {{range .Log}}<li class="{{.Class}}"><span class="t">{{.Time}}</span><span class="sym">{{.Sym}}</span><span class="txt">{{.Text}}</span></li>{{end}}
+  </ol>
+  {{else}}<p class="muted">No engine events were recorded for this update (imports don't produce any).</p>{{end}}
+</section>
+{{end}}
+
+{{if .IsPreview}}
+<section class="panel">
+  <h2>Configuration</h2>
+  {{if .Config}}{{template "kvtable" .Config}}{{else}}<p class="muted">No configuration.</p>{{end}}
+  <p class="muted">Previews don't change the stack's state.</p>
+</section>
+{{else if not .Live}}
+<div class="cols">
+  <section class="panel">
+    <h2>Outputs at #{{.Update.Version}}</h2>
+    {{if .Outputs}}{{template "kvtable" .Outputs}}{{else}}<p class="muted">No outputs.</p>{{end}}
+  </section>
+  <section class="panel">
+    <h2>Configuration</h2>
+    {{if .Config}}{{template "kvtable" .Config}}{{else}}<p class="muted">No configuration.</p>{{end}}
+  </section>
+</div>
+
+<section class="panel">
+  <h2>Resources at #{{.Update.Version}}</h2>
+  {{if .Resources}}{{template "resourcetable" dict "Rows" .Resources "Flat" false "Link" "" "Path" ""}}
+  {{else}}<p class="muted">No resources in this version.</p>{{end}}
+</section>
+{{else}}
+<section class="panel">
+  <h2>Configuration</h2>
+  {{if .Config}}{{template "kvtable" .Config}}{{else}}<p class="muted">No configuration.</p>{{end}}
+  <p class="muted">Outputs and the final resource list appear when the update finishes.</p>
+</section>
+{{end}}
+
+{{if .Environment}}
+<details class="panel">
+  <summary><h2>Environment</h2></summary>
+  {{template "kvtable" .Environment}}
+</details>
+{{end}}
+{{end}}

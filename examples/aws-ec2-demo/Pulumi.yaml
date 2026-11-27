@@ -1,0 +1,233 @@
+name: aws-ec2-demo
+description: EC2 web server in its own VPC, for testing the self-hosted backend with real AWS resources. Run `pulumi destroy` when done.
+runtime: yaml
+
+config:
+  region:
+    type: string
+    default: eu-north-1
+  instanceType:
+    type: string
+    default: t3.micro
+  # Who may reach the web server on port 80. Set it to your own IP, e.g. "203.0.113.7/32".
+  allowedCidr:
+    type: string
+    default: 0.0.0.0/0
+  # Shown on the web page. Change it and run `pulumi up` to see the instance replaced.
+  greeting:
+    type: string
+    default: Hello from a Pulumi stack whose state lives on a self-hosted backend!
+  # Stored in SSM Parameter Store as a SecureString; set with `pulumi config set --secret`.
+  dbPassword:
+    type: string
+
+variables:
+  # Latest Amazon Linux 2023 AMI for x86_64 in the chosen region.
+  amiId:
+    fn::invoke:
+      function: aws:ec2:getAmi
+      arguments:
+        owners: [amazon]
+        mostRecent: true
+        filters:
+          - name: name
+            values: ["al2023-ami-2023.*-x86_64"]
+          - name: state
+            values: [available]
+      options:
+        provider: ${awsProvider}
+      return: id
+  zones:
+    fn::invoke:
+      function: aws:getAvailabilityZones
+      arguments:
+        state: available
+      options:
+        provider: ${awsProvider}
+      return: names
+
+resources:
+  # Explicit provider: pins the region and tags everything this stack creates.
+  awsProvider:
+    type: pulumi:providers:aws
+    properties:
+      region: ${region}
+      defaultTags:
+        tags:
+          Project: aws-ec2-demo
+          Stack: ${pulumi.stack}
+          ManagedBy: stewrd
+
+  # ---- network ----
+  vpc:
+    type: aws:ec2:Vpc
+    properties:
+      cidrBlock: 10.42.0.0/16
+      enableDnsHostnames: true
+      enableDnsSupport: true
+      tags:
+        Name: aws-ec2-demo-${pulumi.stack}
+    options:
+      provider: ${awsProvider}
+
+  gateway:
+    type: aws:ec2:InternetGateway
+    properties:
+      vpcId: ${vpc.id}
+      tags:
+        Name: aws-ec2-demo-igw
+    options:
+      provider: ${awsProvider}
+      parent: ${vpc}
+
+  subnet:
+    type: aws:ec2:Subnet
+    properties:
+      vpcId: ${vpc.id}
+      cidrBlock: 10.42.1.0/24
+      availabilityZone: ${zones[0]}
+      mapPublicIpOnLaunch: true
+      tags:
+        Name: aws-ec2-demo-public
+    options:
+      provider: ${awsProvider}
+      parent: ${vpc}
+
+  routeTable:
+    type: aws:ec2:RouteTable
+    properties:
+      vpcId: ${vpc.id}
+      tags:
+        Name: aws-ec2-demo-public
+    options:
+      provider: ${awsProvider}
+      parent: ${vpc}
+
+  defaultRoute:
+    type: aws:ec2:Route
+    properties:
+      routeTableId: ${routeTable.id}
+      destinationCidrBlock: 0.0.0.0/0
+      gatewayId: ${gateway.id}
+    options:
+      provider: ${awsProvider}
+      parent: ${routeTable}
+
+  routeTableAssociation:
+    type: aws:ec2:RouteTableAssociation
+    properties:
+      routeTableId: ${routeTable.id}
+      subnetId: ${subnet.id}
+    options:
+      provider: ${awsProvider}
+      parent: ${routeTable}
+
+  # ---- firewall: HTTP in from allowedCidr, everything out ----
+  webSecurityGroup:
+    type: aws:ec2:SecurityGroup
+    properties:
+      vpcId: ${vpc.id}
+      description: HTTP access to the aws-ec2-demo web server
+      tags:
+        Name: aws-ec2-demo-web
+    options:
+      provider: ${awsProvider}
+      parent: ${vpc}
+
+  allowHttpIn:
+    type: aws:vpc:SecurityGroupIngressRule
+    properties:
+      securityGroupId: ${webSecurityGroup.id}
+      description: HTTP
+      ipProtocol: tcp
+      fromPort: 80
+      toPort: 80
+      cidrIpv4: ${allowedCidr}
+    options:
+      provider: ${awsProvider}
+      parent: ${webSecurityGroup}
+
+  allowAllOut:
+    type: aws:vpc:SecurityGroupEgressRule
+    properties:
+      securityGroupId: ${webSecurityGroup.id}
+      description: All outbound
+      ipProtocol: "-1"
+      cidrIpv4: 0.0.0.0/0
+    options:
+      provider: ${awsProvider}
+      parent: ${webSecurityGroup}
+
+  # ---- the server ----
+  webServer:
+    type: aws:ec2:Instance
+    properties:
+      ami: ${amiId}
+      instanceType: ${instanceType}
+      subnetId: ${subnet.id}
+      vpcSecurityGroupIds:
+        - ${webSecurityGroup.id}
+      metadataOptions:
+        httpTokens: required # IMDSv2 only
+      rootBlockDevice:
+        volumeSize: 8
+        volumeType: gp3
+        encrypted: true
+      # Changing the user data replaces the instance (watch it in the console's timeline).
+      userDataReplaceOnChange: true
+      userData:
+        fn::join:
+          - "\n"
+          - - "#!/bin/bash"
+            - "set -euo pipefail"
+            - "mkdir -p /srv/www"
+            - "TOKEN=$(curl -sX PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')"
+            - "IID=$(curl -s -H \"X-aws-ec2-metadata-token: $TOKEN\" http://169.254.169.254/latest/meta-data/instance-id)"
+            - "AZ=$(curl -s -H \"X-aws-ec2-metadata-token: $TOKEN\" http://169.254.169.254/latest/meta-data/placement/availability-zone)"
+            - "cat > /srv/www/index.html <<EOF"
+            - "<!doctype html><meta charset=utf-8><title>aws-ec2-demo</title>"
+            - "<body style='font-family:system-ui;max-width:40rem;margin:4rem auto;line-height:1.5'>"
+            - "<h1>${greeting}</h1>"
+            - "<p>Stack <b>${pulumi.organization}/${pulumi.project}/${pulumi.stack}</b></p>"
+            - "<p>Instance <code>$IID</code> in <code>$AZ</code>, booted $(date -u).</p>"
+            - "</body>"
+            - "EOF"
+            - "cat > /etc/systemd/system/demo-web.service <<'EOF'"
+            - "[Unit]"
+            - "Description=aws-ec2-demo static web server"
+            - "After=network-online.target"
+            - "[Service]"
+            - "ExecStart=/usr/bin/python3 -m http.server 80 --directory /srv/www"
+            - "Restart=always"
+            - "[Install]"
+            - "WantedBy=multi-user.target"
+            - "EOF"
+            - "systemctl daemon-reload"
+            - "systemctl enable --now demo-web.service"
+      tags:
+        Name: aws-ec2-demo-${pulumi.stack}
+    options:
+      provider: ${awsProvider}
+      parent: ${subnet}
+
+  # ---- a secret, encrypted by the backend in Pulumi state and by KMS in AWS ----
+  dbPasswordParam:
+    type: aws:ssm:Parameter
+    properties:
+      # SSM reserves names starting with "aws" or "ssm", so the path can't start with the project name.
+      name: /demo/ec2-web/${pulumi.stack}/db-password
+      type: SecureString
+      value: ${dbPassword}
+      description: Demo secret managed by Pulumi
+    options:
+      provider: ${awsProvider}
+
+outputs:
+  url: http://${webServer.publicDns}
+  publicIp: ${webServer.publicIp}
+  instanceId: ${webServer.id}
+  amiId: ${amiId}
+  availabilityZone: ${webServer.availabilityZone}
+  vpcId: ${vpc.id}
+  ssmParameter: ${dbPasswordParam.name}
+  dbPassword: ${dbPassword}

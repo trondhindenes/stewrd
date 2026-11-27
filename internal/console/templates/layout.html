@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{with .Title}}{{.}} · {{end}}stewrd</title>
+<link rel="stylesheet" href="/static/style.css">
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="/"><img src="/static/favicon.svg" alt="" width="22" height="22"><span>stewrd</span></a>
+  {{with .Viewer}}
+  <nav class="orgs" aria-label="Organizations">
+    {{range .Orgs}}<a href="/{{.}}" {{if eq . $.Org}}aria-current="page"{{end}}>{{.}}</a>{{end}}
+  </nav>
+  <div class="me">
+    <span class="avatar" aria-hidden="true">{{slice .Login 0 1}}</span>
+    <span class="username">{{.Login}}</span>
+    <form method="post" action="/logout"><button class="link" type="submit">Sign out</button></form>
+  </div>
+  {{end}}
+</header>
+<main>
+{{template "content" .}}
+</main>
+</body>
+</html>
