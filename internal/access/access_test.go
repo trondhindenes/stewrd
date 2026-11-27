@@ -55,7 +55,7 @@ func TestWhatEachLevelAllows(t *testing.T) {
 		{access.Preview, access.Read},
 		{access.ChangeStack, access.Write}, // update, refresh, destroy, import, cancel
 		{access.EditTags, access.Write},
-		{access.Rename, access.Admin},
+		{access.Rename, access.Write}, // TH-474: rename is a write
 		{access.Delete, access.Admin},
 		{access.ManageAccess, access.Admin},
 		{access.RotateKey, access.Admin},

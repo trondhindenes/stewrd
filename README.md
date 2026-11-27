@@ -104,7 +104,7 @@ the installation's **master key**, which comes from a **key provider** (ADR 0003
 |---|---|---|
 | `gcpkms://projects/P/locations/L/keyRings/R/cryptoKeys/K` | **Recommended.** Google Cloud KMS wraps and unwraps data keys; the master key never leaves KMS. Rotating the key in KMS needs nothing from stewrd. | `roles/cloudkms.cryptoKeyEncrypterDecrypter` on the key |
 | `gcpsm://projects/P/secrets/S[/versions/V]` | Google Secret Manager holds a 32-byte master key (raw or base64), read once at startup. Cheaper than KMS, but the key is then in stewrd's memory. | `roles/secretmanager.secretAccessor` on the secret |
-| `local` (default) | A `master.key` file in the data directory (or `STEWRD_MASTER_KEY`). Allowed, but stewrd warns at startup and shows a console banner. **Back the file up separately from the database**: without it every secret is unrecoverable. | — |
+| `local` (default) | A `master.key` file in the data directory (or `STEWRD_MASTER_KEY`). Allowed, but stewrd warns at startup and shows org admins a console banner. **Back the file up separately from the database**: without it every secret is unrecoverable. | — |
 
 Both GCP providers use Application Default Credentials, so Workload Identity works on GKE.
 
@@ -135,8 +135,9 @@ rewrap is done.
 Every rotation and rewrap is recorded in the audit log.
 
 **During a key provider outage:** each server caches unwrapped data keys for an hour, and keeps
-using a cached key past that (with a warning) while the provider is unreachable. So stacks in use
-keep working through a short outage. Requests that need a key not in the cache, such as creating a
+using a cached key past that (with a warning) while the provider is unreachable, for up to another
+24 hours (`STEWRD_KEY_CACHE_TTL`, `STEWRD_KEY_CACHE_MAX_STALE`). So stacks in use keep working
+through a short outage, and revoking stewrd's access to the key still takes effect. Requests that need a key not in the cache, such as creating a
 stack or the first request for a stack after a restart, fail with 503 until the provider is back,
 and the CLI retries them.
 
@@ -167,8 +168,8 @@ An installation has **one org** (`STEWRD_ORG`); there are no personal orgs (ADR 
 
 - **Roles:** members, and admins who manage people and teams and have admin access to every stack.
 - **Access levels on a stack:** read (view, read outputs and secrets, preview; ADR 0005), write
-  (also update, refresh, destroy, import, edit tags) and admin (also rename, delete, manage
-  access).
+  (also update, refresh, destroy, import, rename, edit tags) and admin (also delete, manage
+  access, rotate the data key).
 - **Default access level:** what every member has on stacks they haven't been given anything more
   specific for (`read` unless changed; `none` or `write` are possible).
 - **Teams:** get access levels on stacks; they never own them. Whoever creates a stack gets admin

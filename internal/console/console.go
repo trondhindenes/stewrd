@@ -54,7 +54,7 @@ type Options struct {
 	// LiveFallbackPoll is how often a live view re-checks the database even without a
 	// notification (to notice expired leases, or a missed notification). Default 5s.
 	LiveFallbackPoll time.Duration
-	// Warning, if set, is shown as a banner on every page to signed-in users (e.g. "the master key
+	// Warning, if set, is shown as a banner on every page to org admins (e.g. "the master key
 	// is in a local file").
 	Warning string
 	// Audit records an audit entry. Default: store it. The server passes its own, which also
@@ -316,7 +316,7 @@ func (c *Console) logout(w http.ResponseWriter, r *http.Request) {
 // ---- rendering ----
 
 func (c *Console) render(w http.ResponseWriter, status int, page string, data map[string]any) {
-	if c.opts.Warning != "" && data["Viewer"] != nil {
+	if v, ok := data["Viewer"].(viewer); ok && c.opts.Warning != "" && v.IsAdmin() {
 		data["Warning"] = c.opts.Warning
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

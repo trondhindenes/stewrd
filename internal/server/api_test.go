@@ -43,6 +43,7 @@ type envOpts struct {
 	keepVersions int
 	keyring      *keys.Keyring // default: a local key file shared by all servers
 	keyCacheTTL  time.Duration
+	maxStale     time.Duration
 	config       func(*server.Config) // adjust the server's config
 	logTo        io.Writer            // JSON request logs (default: discarded)
 }
@@ -96,7 +97,7 @@ func (e *env) addServer(o envOpts) *httptest.Server {
 		logTo = io.Discard
 	}
 	log := slog.New(slog.NewJSONHandler(logTo, nil))
-	cfg := server.Config{Org: "acme", LeaseDuration: o.lease, KeyCacheTTL: o.keyCacheTTL}
+	cfg := server.Config{Org: "acme", LeaseDuration: o.lease, KeyCacheTTL: o.keyCacheTTL, KeyCacheMaxStale: o.maxStale}
 	if o.config != nil {
 		o.config(&cfg)
 	}
@@ -490,6 +491,30 @@ func TestShortKeyServiceOutageDoesNotBreakSecrets(t *testing.T) {
 	kms.SetDown(false)
 	if code := e.call(0, "POST", "/api/stacks/acme/web", tok(testToken), apitype.CreateStackRequest{StackName: "new"}, nil); code != 200 {
 		t.Fatalf("creating a stack after the outage: %d", code)
+	}
+}
+
+func TestALongKeyServiceOutageStopsServingSecrets(t *testing.T) {
+	kms := keystest.NewFake("kms")
+	e := newEnv(t, envOpts{keyring: keys.NewKeyring(kms), keyCacheTTL: 100 * time.Millisecond,
+		maxStale: 200 * time.Millisecond})
+	stack := e.createStack("dev")
+	ct := e.encrypt(0, stack, "hunter2")
+
+	// Revoking stewrd's access to the key (or a long outage) must take effect on running
+	// servers, not only on new ones.
+	kms.SetDown(true)
+	time.Sleep(150 * time.Millisecond) // stale, within the grace period
+	if pt, code := e.decrypt(0, stack, ct); code != 200 || pt != "hunter2" {
+		t.Fatalf("decrypt within the grace period (%d): %q", code, pt)
+	}
+	time.Sleep(250 * time.Millisecond) // past TTL + grace
+	if _, code := e.decrypt(0, stack, ct); code != 503 {
+		t.Fatalf("decrypt long after the key service went away: %d, want 503", code)
+	}
+	kms.SetDown(false)
+	if pt, code := e.decrypt(0, stack, ct); code != 200 || pt != "hunter2" {
+		t.Fatalf("decrypt once the key service is back (%d): %q", code, pt)
 	}
 }
 

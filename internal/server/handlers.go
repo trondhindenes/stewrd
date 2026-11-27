@@ -453,8 +453,8 @@ func (s *Server) updateByVersion(w http.ResponseWriter, r *http.Request) {
 
 // cipherFor returns a cipher for the stack's data key (every version), cached per server.
 // Entries are fresh for KeyCacheTTL; after that the keys are unwrapped again, but if the key
-// provider is unreachable the stale entry keeps being used (and a warning logged), so a short
-// outage of e.g. Cloud KMS doesn't break stacks that were in use. The cache key covers the
+// provider is unreachable the stale entry is still used for up to KeyCacheMaxStale (and a
+// warning logged), so a short outage of e.g. Cloud KMS doesn't break stacks that were in use. The cache key covers the
 // current wrapped key and version, so after a rewrap or rotation (by any server) the old entry is
 // never used again.
 func (s *Server) cipherFor(ctx context.Context, st *store.Stack) (*keys.StackCipher, error) {
@@ -468,8 +468,8 @@ func (s *Server) cipherFor(ctx context.Context, st *store.Stack) (*keys.StackCip
 	}
 	c, err := s.unwrapStackKeys(ctx, st)
 	if err != nil {
-		if ok {
-			s.log.Warn("key provider unavailable; using cached data key", "stack", st.ID, "err", err)
+		if ok && time.Since(cached.at) < s.cfg.KeyCacheTTL+s.cfg.KeyCacheMaxStale {
+			s.log.WarnContext(ctx, "key provider unavailable; using cached data key", "stack", st.ID, "err", err)
 			return cached.c, nil
 		}
 		return nil, err

@@ -134,7 +134,7 @@ func Needs(a Action) Level {
 	switch a {
 	case ViewStack, ReadState, Encrypt, Decrypt, Preview:
 		return Read
-	case ChangeStack, EditTags:
+	case ChangeStack, EditTags, Rename:
 		return Write
 	default:
 		return Admin

@@ -48,6 +48,8 @@ directory. It sets `STEWRD_ADDR=:8080`, `STEWRD_METRICS_ADDR=:9090`, `STEWRD_DAT
 | `STEWRD_KEY_PROVIDER` | `local` | where the master key comes from: `local`, `gcpkms://…` or `gcpsm://…` (see the README) |
 | `STEWRD_PREVIOUS_KEY_PROVIDERS` | — | comma-separated providers kept only to read data keys they wrapped earlier |
 | `STEWRD_MASTER_KEY` | (generated file) | for `local`: base64 32-byte master key; takes precedence over `master.key` |
+| `STEWRD_KEY_CACHE_TTL` / `-key-cache-ttl` | `1h` | how long an unwrapped data key is used before the key provider is asked again |
+| `STEWRD_KEY_CACHE_MAX_STALE` / `-key-cache-max-stale` | `24h` | while the key provider is unreachable, how much longer an expired data key may still be used. After that, the stack's secrets fail with 503 until the provider is back, so revoking stewrd's access to the key takes effect within `TTL + max stale` |
 
 ## Console and single sign-on
 

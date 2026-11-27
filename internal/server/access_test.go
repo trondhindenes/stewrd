@@ -75,7 +75,7 @@ func stackRoutes() []route {
 		{"destroy", "POST", "/destroy", apitype.UpdateProgramRequest{Name: "web", Runtime: "yaml"}, access.Write},
 		{"import", "POST", "/import", json.RawMessage(`{"version":3,"deployment":{}}`), access.Write},
 		{"tags", "PATCH", "/tags", map[string]string{"a": "b"}, access.Write},
-		{"rename", "POST", "/rename", apitype.StackRenameRequest{NewName: "renamed"}, access.Admin},
+		{"rename", "POST", "/rename", apitype.StackRenameRequest{NewName: "renamed"}, access.Write},
 		{"delete", "DELETE", "", nil, access.Admin},
 	}
 }

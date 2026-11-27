@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"stewrd/internal/access"
 	"stewrd/internal/blob"
 	"stewrd/internal/store"
 	"stewrd/internal/testdb"
@@ -432,16 +433,17 @@ func TestShutdownEndsOpenLiveStreams(t *testing.T) {
 	}
 }
 
-func TestWarningBannerIsShownToSignedInUsers(t *testing.T) {
+func TestWarningBannerIsShownToAdminsOnly(t *testing.T) {
 	f := setupFixture(t, Options{Warning: "The master key is in a local file"})
-	c := client(t)
-	if _, body := get(t, c, f.srv.URL+"/login"); strings.Contains(body, "master key is in a local file") {
+	if _, body := get(t, client(t), f.srv.URL+"/login"); strings.Contains(body, "master key is in a local file") {
 		t.Error("banner shown before sign-in")
 	}
-	if resp, err := c.PostForm(f.srv.URL+"/login", url.Values{"token": {"tok-alice"}}); err == nil {
-		resp.Body.Close()
+	member := signIn(t, f, "tok-alice")
+	if _, body := get(t, member, f.srv.URL+"/acme"); strings.Contains(body, "master key is in a local file") {
+		t.Error("banner shown to a member, who can't act on it")
 	}
-	if _, body := get(t, c, f.srv.URL+"/acme"); !strings.Contains(body, "master key is in a local file") {
-		t.Error("banner missing after sign-in")
+	admin := signIn(t, f, f.addUser(t, "root", access.RoleAdmin))
+	if _, body := get(t, admin, f.srv.URL+"/acme"); !strings.Contains(body, "master key is in a local file") {
+		t.Error("banner missing for an admin")
 	}
 }

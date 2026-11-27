@@ -37,6 +37,10 @@ type Config struct {
 	// KeyCacheTTL is how long an unwrapped data key is used before it's unwrapped again.
 	// Default 1h.
 	KeyCacheTTL time.Duration
+	// KeyCacheMaxStale is how much longer an expired cache entry may be used while the key
+	// provider is unreachable. After that, secrets of that stack fail (503) until the provider
+	// is back, so revoking stewrd's access to the key takes effect. Default 24h.
+	KeyCacheMaxStale time.Duration
 	// AuditStream, if set, also receives every audit entry as a JSON line.
 	AuditStream io.Writer
 	// DisableCapabilities stops advertising delta checkpoints and batch encryption, so the CLI
@@ -74,6 +78,9 @@ func New(cfg Config, st *store.Store, kr *keys.Keyring, log *slog.Logger) *Serve
 	}
 	if cfg.KeyCacheTTL == 0 {
 		cfg.KeyCacheTTL = time.Hour
+	}
+	if cfg.KeyCacheMaxStale == 0 {
+		cfg.KeyCacheMaxStale = 24 * time.Hour
 	}
 	if cfg.DeltaCutoffBytes == 0 {
 		cfg.DeltaCutoffBytes = 64 << 10

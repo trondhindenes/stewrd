@@ -147,11 +147,14 @@ func serve(args []string) error {
 		"allow signing in to the console with an access token (turn off when SSO is set up)")
 	noCaps := fs.Bool("disable-capabilities", os.Getenv("STEWRD_DISABLE_CAPABILITIES") == "true",
 		"don't offer delta checkpoints or batch encryption to the CLI")
-	deltaCutoffDefault, _ := strconv.Atoi(env("STEWRD_DELTA_CUTOFF_BYTES", "65536"))
-	deltaCutoff := fs.Int("delta-cutoff-bytes", deltaCutoffDefault,
+	deltaCutoff := fs.Int("delta-cutoff-bytes", envInt("STEWRD_DELTA_CUTOFF_BYTES", 65536),
 		"the CLI sends checkpoint deltas only for states at least this large")
 	auditStdout := fs.Bool("audit-stdout", os.Getenv("STEWRD_AUDIT_STDOUT") == "true",
 		"also write every audit entry to stdout as a JSON line (for a log collector or SIEM)")
+	keyCacheTTL := fs.Duration("key-cache-ttl", envDuration("STEWRD_KEY_CACHE_TTL", time.Hour),
+		"how long an unwrapped data key is used before the key provider is asked again")
+	keyCacheMaxStale := fs.Duration("key-cache-max-stale", envDuration("STEWRD_KEY_CACHE_MAX_STALE", 24*time.Hour),
+		"while the key provider is unreachable, how much longer an expired data key may still be used")
 	logFormat := fs.String("log-format", env("STEWRD_LOG_FORMAT", "json"), "log format: json or text")
 	logLevel := fs.String("log-level", env("STEWRD_LOG_LEVEL", "info"), "log level: debug, info, warn or error")
 	metricsAddr := fs.String("metrics-addr", env("STEWRD_METRICS_ADDR", ""),
@@ -258,6 +261,7 @@ func serve(args []string) error {
 		return v
 	}
 	cfg := server.Config{Org: *org, DisableCapabilities: *noCaps, DeltaCutoffBytes: *deltaCutoff,
+		KeyCacheTTL: *keyCacheTTL, KeyCacheMaxStale: *keyCacheMaxStale,
 		TrustedProxies: proxies, Limits: server.Limits{
 			TokenRate: off(*tokenRate), TokenBurst: *tokenBurst, IPRate: off(*ipRate), IPBurst: *ipBurst,
 			SignInPerMinute: int(off(float64(*signInRate))),
