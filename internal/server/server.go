@@ -167,6 +167,7 @@ func (s *Server) apiHandler() http.Handler {
 	mux.HandleFunc("POST "+updatePath+"/complete", s.audited("operation.complete", s.lease(s.completeUpdate)))
 
 	s.tokenRoutes(mux)
+	s.keyRoutes(mux)
 
 	mux.HandleFunc("/", s.unknown)
 

@@ -139,3 +139,55 @@ func TestUnknownProviderIsAnError(t *testing.T) {
 		t.Fatal("unwrapping with an unconfigured provider succeeded")
 	}
 }
+
+func wrapped(t *testing.T, kr *keys.Keyring, stack string, version uint32) keys.StackKey {
+	t.Helper()
+	w, p, err := kr.NewWrappedDEK(context.Background(), stack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return keys.StackKey{Version: version, Provider: p, Wrapped: w}
+}
+
+func TestRotatedStacksStillDecryptOldSecrets(t *testing.T) {
+	ctx := context.Background()
+	kr := keys.NewKeyring(keystest.NewFake("k"))
+	v0 := wrapped(t, kr, "s", 0)
+	before, err := kr.Cipher(ctx, "s", []keys.StackKey{v0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, _ := before.Encrypt([]byte("old secret"))
+
+	v1 := wrapped(t, kr, "s", 1)
+	after, err := kr.Cipher(ctx, "s", []keys.StackKey{v0, v1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pt, err := after.Decrypt(old); err != nil || string(pt) != "old secret" {
+		t.Fatalf("old ciphertext after rotation: %q %v", pt, err)
+	}
+	fresh, _ := after.Encrypt([]byte("new secret"))
+	if after.KeyVersion(fresh) != 1 || after.KeyVersion(old) != 0 {
+		t.Fatalf("key versions: new %d, old %d", after.KeyVersion(fresh), after.KeyVersion(old))
+	}
+	// Without the old key version, the old secret is unreadable, and the new one still works.
+	onlyNew, _ := kr.Cipher(ctx, "s", []keys.StackKey{v1})
+	if _, err := onlyNew.Decrypt(old); err == nil {
+		t.Fatal("old ciphertext decrypted without its key version")
+	}
+	if pt, err := onlyNew.Decrypt(fresh); err != nil || string(pt) != "new secret" {
+		t.Fatalf("new ciphertext: %q %v", pt, err)
+	}
+}
+
+func TestVersionedCiphertextsAreBoundToTheirStack(t *testing.T) {
+	ctx := context.Background()
+	kr := keys.NewKeyring(keystest.NewFake("k"))
+	a, _ := kr.Cipher(ctx, "a", []keys.StackKey{wrapped(t, kr, "a", 0), wrapped(t, kr, "a", 1)})
+	b, _ := kr.Cipher(ctx, "b", []keys.StackKey{wrapped(t, kr, "b", 0), wrapped(t, kr, "b", 1)})
+	ct, _ := a.Encrypt([]byte("x"))
+	if _, err := b.Decrypt(ct); err == nil {
+		t.Fatal("stack a's v1 ciphertext decrypted under stack b")
+	}
+}

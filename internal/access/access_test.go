@@ -58,6 +58,7 @@ func TestWhatEachLevelAllows(t *testing.T) {
 		{access.Rename, access.Admin},
 		{access.Delete, access.Admin},
 		{access.ManageAccess, access.Admin},
+		{access.RotateKey, access.Admin},
 	}
 	for _, c := range cases {
 		for _, l := range []access.Level{access.None, access.Read, access.Write, access.Admin} {

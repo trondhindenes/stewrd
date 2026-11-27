@@ -39,12 +39,18 @@ export STORAGE_EMULATOR_HOST="http://127.0.0.1:${STEWRD_GCS_PORT:-54443}"
 curl -sf -o /dev/null -X POST "$STORAGE_EMULATOR_HOST/storage/v1/b?project=dev" \
   -H 'Content-Type: application/json' -d '{"name":"stewrd-dev"}' || true
 
-STEWRD_DATABASE_URL="postgres://stewrd:stewrd@127.0.0.1:$PG_PORT/$DB?sslmode=disable" \
-STEWRD_CHECKPOINT_STORE="gs://stewrd-dev/$DB/" \
-STEWRD_DATA_DIR=$WORK/data STEWRD_BOOTSTRAP_TOKEN=$TOKEN STEWRD_USER=tester STEWRD_ORG=acme \
-  "$WORK/stewrd" serve -addr "127.0.0.1:$PORT" >"$WORK/server.log" 2>&1 &
-SERVER_PID=$!
-for _ in $(seq 50); do curl -sf "$URL/api/capabilities" >/dev/null && break; sleep 0.1; done
+# The server's (and the CLI tools') environment.
+export STEWRD_DATABASE_URL="postgres://stewrd:stewrd@127.0.0.1:$PG_PORT/$DB?sslmode=disable"
+export STEWRD_CHECKPOINT_STORE="gs://stewrd-dev/$DB/" STEWRD_DATA_DIR=$WORK/data
+
+start_server() {
+  STEWRD_BOOTSTRAP_TOKEN=$TOKEN STEWRD_USER=tester STEWRD_ORG=acme STEWRD_DRAIN_DELAY=0s \
+    "$WORK/stewrd" serve -addr "127.0.0.1:$PORT" >>"$WORK/server.log" 2>&1 &
+  SERVER_PID=$!
+  for _ in $(seq 50); do curl -sf "$URL/api/capabilities" >/dev/null && break; sleep 0.1; done
+}
+stop_server() { kill "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null || true; }
+start_server
 
 export PULUMI_HOME=${PULUMI_E2E_HOME:-$WORK/pulumi-home}
 export PULUMI_ACCESS_TOKEN=$TOKEN PULUMI_SKIP_UPDATE_CHECK=true
@@ -137,18 +143,42 @@ curl -s -b "$JAR" "$URL/acme/demo/prod/resources" | grep -q "$PET" && pass "cons
 if curl -s -b "$JAR" "$URL/acme/demo/prod" | grep -q hunter2; then fail "console leaked a secret"; else pass "console masks secrets"; fi
 
 step "access levels"
-DBENV=(STEWRD_DATABASE_URL="postgres://stewrd:stewrd@127.0.0.1:$PG_PORT/$DB?sslmode=disable" STEWRD_CHECKPOINT_STORE="gs://stewrd-dev/$DB/" STEWRD_DATA_DIR=$WORK/data)
-VIEWER_TOKEN=$(env "${DBENV[@]}" "$WORK/stewrd" token create -user viewer 2>/dev/null)
+VIEWER_TOKEN=$("$WORK/stewrd" token create -user viewer 2>/dev/null)
 [ -n "$VIEWER_TOKEN" ] || fail "token create for viewer"
 PULUMI_ACCESS_TOKEN=$VIEWER_TOKEN pulumi stack output petName >/dev/null 2>&1 && pass "a reader can read outputs" || fail "reader stack output"
 if PULUMI_ACCESS_TOKEN=$VIEWER_TOKEN pulumi up --yes >"$WORK/viewer-up.out" 2>&1; then fail "a reader ran pulumi up"; fi
 grep -q 'need write access' "$WORK/viewer-up.out" && pass "a reader can't run pulumi up (403)" || fail "unexpected: $(tail -3 "$WORK/viewer-up.out")"
 
 step "keys rewrap"
-out=$(STEWRD_DATABASE_URL="postgres://stewrd:stewrd@127.0.0.1:$PG_PORT/$DB?sslmode=disable" \
-  STEWRD_CHECKPOINT_STORE="gs://stewrd-dev/$DB/" STEWRD_DATA_DIR=$WORK/data "$WORK/stewrd" keys rewrap 2>/dev/null)
+out=$("$WORK/stewrd" keys rewrap 2>/dev/null)
 echo "$out" | grep -q '^moved 0 data keys to local:' && pass "keys rewrap: nothing to move" || fail "keys rewrap: $out"
 [ "$(pulumi config get mySecret)" = hunter2 ] && pass "secrets still readable after rewrap" || fail "secret after rewrap"
+
+# first byte and key version of a base64 ciphertext: "1 0" (v1 format) or "2 <version>"
+ct_version() { echo "$1" | base64 -d 2>/dev/null | head -c 5 | od -An -tu1 | awk 'NR == 1 { if ($1 == 2) print 2, $2*16777216+$3*65536+$4*256+$5; else print $1, 0 }'; }
+
+step "rotate the stack's data key, then re-encrypt"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: token $TOKEN" "$URL/api/stacks/acme/demo/prod/keys/rotate")
+[ "$code" = 200 ] && pass "stack key rotated" || fail "rotate: $code"
+[ "$(pulumi config get mySecret)" = hunter2 ] && pass "old secrets readable after rotation" || fail "secret after rotation"
+pulumi stack change-secrets-provider default >/dev/null 2>&1 || fail "pulumi stack change-secrets-provider default"
+SECURE=$(sed -n 's/.*secure: *//p' Pulumi.prod.yaml | head -1)
+[ "$(ct_version "$SECURE")" = "2 1" ] && pass "config re-encrypted with key version 1" || fail "config secret version: $(ct_version "$SECURE")"
+pulumi stack export --file rotated.json
+STATE_CTS=$(grep -o '"ciphertext": *"[^"]*"' rotated.json | sed 's/.*: *"//; s/"$//')
+OLD=0; for c in $STATE_CTS; do [ "$(ct_version "$c")" = "2 1" ] || OLD=$((OLD+1)); done
+[ -n "$STATE_CTS" ] && [ "$OLD" = 0 ] && pass "state secrets re-encrypted with key version 1" || fail "$OLD state secrets still on an old key"
+[ "$(pulumi stack output mySecret --show-secrets)" = hunter2 ] && pass "outputs readable after re-encryption" || fail "outputs after re-encryption"
+
+step "rotate the local master key"
+"$WORK/stewrd" keys new-local-key >/dev/null || fail "keys new-local-key"
+stop_server; start_server
+[ "$(pulumi config get mySecret)" = hunter2 ] && pass "secrets readable with the new master key active" || fail "secret after new master key"
+"$WORK/stewrd" keys rewrap 2>/dev/null | grep -q '^moved 2 data keys' && pass "rewrap moved both key versions" || fail "rewrap after new master key"
+status=$("$WORK/stewrd" keys status 2>/dev/null)
+[ "$(echo "$status" | grep -c 'data key versions')" = 1 ] && pass "keys status: everything on the new key" || fail "keys status: $status"
+stop_server; rm "$WORK"/data/master.key.retired-*; start_server
+[ "$(pulumi config get mySecret)" = hunter2 ] && pass "secrets readable after deleting the old master key" || fail "secret without old key"
 
 step "destroy / rm"
 if pulumi stack rm --yes >/dev/null 2>&1; then fail "rm with resources succeeded"; else pass "rm refused while resources exist"; fi

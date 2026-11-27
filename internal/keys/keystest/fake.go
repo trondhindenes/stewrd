@@ -13,10 +13,11 @@ import (
 // Fake is an in-memory stand-in for a remote key service. Its master key never leaves it, like
 // Cloud KMS, and it can be switched into an outage.
 type Fake struct {
-	id    string
-	aead  cipher.AEAD
-	down  atomic.Bool
-	calls atomic.Int64
+	id        string
+	aead      cipher.AEAD
+	down      atomic.Bool
+	calls     atomic.Int64
+	failAfter atomic.Int64 // >0: fail once calls exceed this
 }
 
 // ErrUnavailable is returned while the fake is down.
@@ -35,12 +36,26 @@ func (f *Fake) ID() string { return f.id }
 // SetDown simulates an outage.
 func (f *Fake) SetDown(down bool) { f.down.Store(down) }
 
+// FailAfter makes the fake fail every request after the first n from now (0 turns it off).
+func (f *Fake) FailAfter(n int64) {
+	if n <= 0 {
+		f.failAfter.Store(0)
+		return
+	}
+	f.failAfter.Store(f.calls.Load() + n)
+}
+
+func (f *Fake) failing() bool {
+	n := f.failAfter.Load()
+	return f.down.Load() || (n > 0 && f.calls.Load() > n)
+}
+
 // Calls is how many wrap/unwrap requests the fake has received.
 func (f *Fake) Calls() int64 { return f.calls.Load() }
 
 func (f *Fake) Wrap(_ context.Context, dek, aad []byte) ([]byte, error) {
 	f.calls.Add(1)
-	if f.down.Load() {
+	if f.failing() {
 		return nil, ErrUnavailable
 	}
 	nonce := make([]byte, f.aead.NonceSize())
@@ -50,7 +65,7 @@ func (f *Fake) Wrap(_ context.Context, dek, aad []byte) ([]byte, error) {
 
 func (f *Fake) Unwrap(_ context.Context, wrapped, aad []byte) ([]byte, error) {
 	f.calls.Add(1)
-	if f.down.Load() {
+	if f.failing() {
 		return nil, ErrUnavailable
 	}
 	ns := f.aead.NonceSize()

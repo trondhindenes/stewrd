@@ -90,3 +90,17 @@ func LocalKeyExists(envKey, dataDir string) bool {
 	_, err := os.Stat(filepath.Join(dataDir, "master.key"))
 	return err == nil
 }
+
+// LoadLocalFile loads a master key file (base64, 32 bytes), e.g. a retired one, without
+// generating anything.
+func LoadLocalFile(path string) (Provider, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	k, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(b)))
+	if err != nil {
+		return nil, fmt.Errorf("decoding %s: %w", path, err)
+	}
+	return newMasterKeyProvider(localPrefix, k)
+}

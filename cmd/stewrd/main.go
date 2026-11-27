@@ -329,20 +329,41 @@ func loadKeyring(ctx context.Context, dataDir string) (*keys.Keyring, error) {
 		}
 		others = append(others, p)
 	}
+	// Retired local key files (from `stewrd keys new-local-key`) stay readable.
+	retired, _ := filepath.Glob(filepath.Join(dataDir, "master.key.retired-*"))
+	for _, f := range retired {
+		p, err := keys.LoadLocalFile(f)
+		if err != nil {
+			return nil, fmt.Errorf("retired master key %s: %w", f, err)
+		}
+		others = append(others, p)
+	}
 	return keys.NewKeyring(active, others...), nil
 }
 
+const keysUsage = `usage:
+  stewrd keys status                         which key providers wrap how many data keys
+  stewrd keys rewrap [-all]                  re-wrap data keys with STEWRD_KEY_PROVIDER
+                                             (-all: every key, e.g. after rotating the key in KMS)
+  stewrd keys rotate-stack org/project/stack give a stack a new data key version
+  stewrd keys new-local-key                  retire the local master.key and generate a new one`
+
 func keysCmd(args []string) error {
-	if len(args) == 0 || args[0] != "rewrap" {
-		return errors.New("usage: stewrd keys rewrap   (re-wraps every data key with STEWRD_KEY_PROVIDER)")
+	if len(args) == 0 {
+		return errors.New(keysUsage)
 	}
-	fs := flag.NewFlagSet("keys rewrap", flag.ExitOnError)
+	sub := args[0]
+	fs := flag.NewFlagSet("keys "+sub, flag.ExitOnError)
 	var sc storeConfig
 	sc.flags(fs)
+	all := fs.Bool("all", false, "rewrap: re-wrap every data key, resuming an interrupted run")
 	_ = fs.Parse(args[1:])
-
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	ctx := context.Background()
+
+	if sub == "new-local-key" {
+		return newLocalKey(sc.dataDir)
+	}
 	kr, err := loadKeyring(ctx, sc.dataDir)
 	if err != nil {
 		return err
@@ -352,16 +373,79 @@ func keysCmd(args []string) error {
 		return err
 	}
 	defer st.Close()
-	moved, err := server.RewrapDataKeys(ctx, st, kr, log)
-	result := "ok"
-	if err != nil {
-		result = "failed"
+
+	switch sub {
+	case "status":
+		counts, err := st.KeyProviderCounts(ctx)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("active provider: %s\n", kr.Active().ID())
+		for p, n := range counts {
+			if p == "" {
+				p = "(local key file, unrecorded)"
+			}
+			fmt.Printf("  %-60s %d data key versions\n", p, n)
+		}
+		return nil
+	case "rewrap":
+		moved, err := server.RewrapDataKeys(ctx, st, kr, log, server.RewrapOptions{All: *all})
+		result := "ok"
+		if err != nil {
+			result = "failed"
+		}
+		auditCLI(st, "keys.rewrap", kr.Active().ID(), result, map[string]any{"moved": moved, "all": *all})
+		if err != nil {
+			return fmt.Errorf("after moving %d keys (run again to resume): %w", moved, err)
+		}
+		fmt.Printf("moved %d data keys to %s\n", moved, kr.Active().ID())
+		return nil
+	case "rotate-stack":
+		parts := strings.Split(fs.Arg(0), "/")
+		if len(parts) != 3 {
+			return errors.New("usage: stewrd keys rotate-stack org/project/stack")
+		}
+		stack, err := st.GetStack(ctx, parts[0], parts[1], parts[2])
+		if err != nil {
+			return fmt.Errorf("stack %s: %w", fs.Arg(0), err)
+		}
+		wrapped, provider, err := kr.NewWrappedDEK(ctx, stack.ID)
+		if err != nil {
+			return err
+		}
+		v, err := st.RotateStackKey(ctx, stack.ID, stack.DEKVersion, wrapped, provider)
+		if err != nil {
+			return err
+		}
+		auditCLI(st, "keys.rotate-stack", fs.Arg(0), "ok", map[string]any{"version": v})
+		fmt.Printf("%s now uses data key version %d. Re-encrypt its existing secrets with:\n"+
+			"  pulumi stack change-secrets-provider default   (run in the stack's project)\n", fs.Arg(0), v)
+		return nil
+	default:
+		return errors.New(keysUsage)
 	}
-	auditCLI(st, "keys.rewrap", kr.Active().ID(), result, map[string]any{"moved": moved})
-	if err != nil {
-		return fmt.Errorf("after moving %d keys: %w", moved, err)
+}
+
+// newLocalKey retires <data>/master.key (renamed to master.key.retired-<time>, still loaded to
+// read keys it wrapped) and generates a new one.
+func newLocalKey(dataDir string) error {
+	cur := filepath.Join(dataDir, "master.key")
+	if _, err := os.Stat(cur); err != nil {
+		return fmt.Errorf("no local master key at %s", cur)
 	}
-	fmt.Printf("moved %d data keys to %s\n", moved, kr.Active().ID())
+	retired := cur + ".retired-" + time.Now().UTC().Format("20060102T150405Z")
+	if err := os.Rename(cur, retired); err != nil {
+		return err
+	}
+	p, err := keys.LoadLocal("", dataDir)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("New master key %s generated; the old one is kept at %s.\n"+
+		"1. Restart every stewrd server (they load the new key, and keep reading with the old one).\n"+
+		"2. Run: stewrd keys rewrap\n"+
+		"3. When `stewrd keys status` shows nothing left on the old key, back it up and delete it.\n",
+		p.ID(), retired)
 	return nil
 }
 

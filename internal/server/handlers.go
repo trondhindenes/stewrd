@@ -450,21 +450,22 @@ func (s *Server) updateByVersion(w http.ResponseWriter, r *http.Request) {
 
 // ---- secrets ----
 
-// cipherFor returns the stack's unwrapped data key, cached per server. Entries are fresh for
-// KeyCacheTTL; after that the key is unwrapped again, but if the key provider is unreachable the
-// stale entry keeps being used (and a warning logged), so a short outage of e.g. Cloud KMS doesn't
-// break stacks that were in use. The cache key includes a hash of the wrapped key, so after a key
-// rotation (by any server) the old entry is never used again.
+// cipherFor returns a cipher for the stack's data key (every version), cached per server.
+// Entries are fresh for KeyCacheTTL; after that the keys are unwrapped again, but if the key
+// provider is unreachable the stale entry keeps being used (and a warning logged), so a short
+// outage of e.g. Cloud KMS doesn't break stacks that were in use. The cache key covers the
+// current wrapped key and version, so after a rewrap or rotation (by any server) the old entry is
+// never used again.
 func (s *Server) cipherFor(ctx context.Context, st *store.Stack) (*keys.StackCipher, error) {
 	sum := sha256.Sum256(st.DEK)
-	key := st.ID + ":" + st.DEKProvider + ":" + hex.EncodeToString(sum[:8])
+	key := fmt.Sprintf("%s:%s:%d:%s", st.ID, st.DEKProvider, st.DEKVersion, hex.EncodeToString(sum[:8]))
 	s.dekMu.Lock()
 	cached, ok := s.dekCache[key]
 	s.dekMu.Unlock()
 	if ok && time.Since(cached.at) < s.cfg.KeyCacheTTL {
 		return cached.c, nil
 	}
-	c, err := s.keys.DEK(ctx, st.ID, st.DEKProvider, st.DEK)
+	c, err := s.unwrapStackKeys(ctx, st)
 	if err != nil {
 		if ok {
 			s.log.Warn("key provider unavailable; using cached data key", "stack", st.ID, "err", err)
@@ -479,6 +480,18 @@ func (s *Server) cipherFor(ctx context.Context, st *store.Stack) (*keys.StackCip
 	s.dekCache[key] = cachedCipher{c: c, at: time.Now()}
 	s.dekMu.Unlock()
 	return c, nil
+}
+
+func (s *Server) unwrapStackKeys(ctx context.Context, st *store.Stack) (*keys.StackCipher, error) {
+	wrapped, err := s.store.StackKeys(ctx, st)
+	if err != nil {
+		return nil, err
+	}
+	versions := make([]keys.StackKey, len(wrapped))
+	for i, w := range wrapped {
+		versions[i] = keys.StackKey{Version: w.Version, Provider: w.Provider, Wrapped: w.Wrapped}
+	}
+	return s.keys.Cipher(ctx, st.ID, versions)
 }
 
 type cachedCipher struct {

@@ -118,6 +118,24 @@ serving and to re-run. After that the old key is no longer needed; keep a backup
 sure. To move away from any other provider, list it in `STEWRD_PREVIOUS_KEY_PROVIDERS` until the
 rewrap is done.
 
+**Rotating keys:**
+
+- **The master key in Cloud KMS:** rotate it in KMS as usual; KMS keeps old key versions working.
+  To move every data key onto the newest version, run `stewrd keys rewrap -all`, or POST
+  `{"all":true}` to `/api/orgs/<org>/keys/rewrap` as an org admin. An interrupted run resumes where
+  it stopped.
+- **The local master key file:** `stewrd keys new-local-key` retires `master.key` (renamed, and still
+  loaded for reading) and generates a new one. Restart every server, run `stewrd keys rewrap`, and
+  once `stewrd keys status` (or `GET /api/orgs/<org>/keys`) shows nothing left on the old key, back
+  it up and delete it.
+- **A stack's data key:** `stewrd keys rotate-stack org/project/stack`, or POST
+  `/api/stacks/<org>/<project>/<stack>/keys/rotate` as an admin of that stack, adds a new key
+  version. Existing secrets stay readable with the old version (ADR 0006). To re-encrypt them, run
+  `pulumi stack change-secrets-provider default` in the stack's project. It re-encrypts the config in
+  `Pulumi.<stack>.yaml` (commit the change) and the state.
+
+Every rotation and rewrap is recorded in the audit log.
+
 **During a key provider outage:** each server caches unwrapped data keys for an hour, and keeps
 using a cached key past that (with a warning) while the provider is unreachable. So stacks in use
 keep working through a short outage. Requests that need a key not in the cache, such as creating a

@@ -115,10 +115,12 @@ const (
 	Rename                     // rename the stack
 	Delete                     // delete the stack
 	ManageAccess               // change who has access to the stack
+	RotateKey                  // give the stack a new data key version
 )
 
 var actionNames = [...]string{"view the stack", "read its state", "encrypt values", "decrypt secrets",
-	"run a preview", "change the stack", "edit tags", "rename the stack", "delete the stack", "manage access"}
+	"run a preview", "change the stack", "edit tags", "rename the stack", "delete the stack", "manage access",
+	"rotate its data key"}
 
 func (a Action) String() string {
 	if a < 0 || int(a) >= len(actionNames) {
