@@ -256,3 +256,5 @@ a.badge:hover { text-decoration: none; filter: brightness(0.97); }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spin { animation: none; border-right-color: currentColor; opacity: .5; } }
 #live-counts .chg { font-family: inherit; font-size: 14px; }
+
+.banner { background: var(--warn-bg); color: var(--warn); border: 1px solid currentColor; border-radius: var(--radius); padding: 10px 14px; margin-bottom: 20px; font-weight: 600; }

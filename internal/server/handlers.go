@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -126,12 +127,12 @@ func (s *Server) createStack(w http.ResponseWriter, r *http.Request) {
 		ID: store.NewID(), Org: r.PathValue("org"), Project: r.PathValue("project"), Name: req.StackName,
 		Tags: req.Tags,
 	}
-	dek, err := s.keys.NewWrappedDEK(st.ID)
+	dek, provider, err := s.keys.NewWrappedDEK(r.Context(), st.ID)
 	if err != nil {
-		s.internalError(w, err)
+		s.keyServiceError(w, err)
 		return
 	}
-	st.DEK = dek
+	st.DEK, st.DEKProvider = dek, provider
 
 	var initial []byte
 	if req.State != nil {
@@ -403,29 +404,50 @@ func (s *Server) updateByVersion(w http.ResponseWriter, r *http.Request) {
 
 // ---- secrets ----
 
-// cipherFor returns the stack's unwrapped data key, cached per server. The cache key includes a
-// hash of the wrapped key, so when a key is rotated (by any server) the old entry is simply never
-// used again; no cross-server invalidation is needed.
-func (s *Server) cipherFor(st *store.Stack) (*keys.StackCipher, error) {
+// cipherFor returns the stack's unwrapped data key, cached per server. Entries are fresh for
+// KeyCacheTTL; after that the key is unwrapped again, but if the key provider is unreachable the
+// stale entry keeps being used (and a warning logged), so a short outage of e.g. Cloud KMS doesn't
+// break stacks that were in use. The cache key includes a hash of the wrapped key, so after a key
+// rotation (by any server) the old entry is never used again.
+func (s *Server) cipherFor(ctx context.Context, st *store.Stack) (*keys.StackCipher, error) {
 	sum := sha256.Sum256(st.DEK)
-	key := st.ID + ":" + hex.EncodeToString(sum[:8])
+	key := st.ID + ":" + st.DEKProvider + ":" + hex.EncodeToString(sum[:8])
 	s.dekMu.Lock()
-	defer s.dekMu.Unlock()
-	if c, ok := s.dekCache[key]; ok {
-		return c, nil
+	cached, ok := s.dekCache[key]
+	s.dekMu.Unlock()
+	if ok && time.Since(cached.at) < s.cfg.KeyCacheTTL {
+		return cached.c, nil
 	}
-	c, err := s.keys.DEK(st.ID, st.DEK)
+	c, err := s.keys.DEK(ctx, st.ID, st.DEKProvider, st.DEK)
 	if err != nil {
+		if ok {
+			s.log.Warn("key provider unavailable; using cached data key", "stack", st.ID, "err", err)
+			return cached.c, nil
+		}
 		return nil, err
 	}
+	s.dekMu.Lock()
 	if len(s.dekCache) >= maxCachedKeys {
 		clear(s.dekCache) // crude but bounded; unwrapping again is cheap enough
 	}
-	s.dekCache[key] = c
+	s.dekCache[key] = cachedCipher{c: c, at: time.Now()}
+	s.dekMu.Unlock()
 	return c, nil
 }
 
+type cachedCipher struct {
+	c  *keys.StackCipher
+	at time.Time
+}
+
 const maxCachedKeys = 10000
+
+// keyServiceError reports a failure to reach the key provider as 503, so the CLI's retries kick
+// in and operators see an availability problem rather than a bug.
+func (s *Server) keyServiceError(w http.ResponseWriter, err error) {
+	s.log.Error("key provider error", "err", err)
+	writeError(w, http.StatusServiceUnavailable, "Service Unavailable: the key provider is unreachable")
+}
 
 func (s *Server) encrypt(w http.ResponseWriter, r *http.Request) {
 	var req apitype.EncryptValueRequest
@@ -433,9 +455,9 @@ func (s *Server) encrypt(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	c, err := s.cipherFor(stackFrom(r))
+	c, err := s.cipherFor(r.Context(), stackFrom(r))
 	if err != nil {
-		s.internalError(w, err)
+		s.keyServiceError(w, err)
 		return
 	}
 	ct, err := c.Encrypt(req.Plaintext)
@@ -452,9 +474,9 @@ func (s *Server) decrypt(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	c, err := s.cipherFor(stackFrom(r))
+	c, err := s.cipherFor(r.Context(), stackFrom(r))
 	if err != nil {
-		s.internalError(w, err)
+		s.keyServiceError(w, err)
 		return
 	}
 	pt, err := c.Decrypt(req.Ciphertext)
@@ -471,9 +493,9 @@ func (s *Server) batchEncrypt(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	c, err := s.cipherFor(stackFrom(r))
+	c, err := s.cipherFor(r.Context(), stackFrom(r))
 	if err != nil {
-		s.internalError(w, err)
+		s.keyServiceError(w, err)
 		return
 	}
 	resp := apitype.BatchEncryptResponse{Ciphertexts: make([][]byte, 0, len(req.Plaintexts))}
@@ -494,9 +516,9 @@ func (s *Server) batchDecrypt(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	c, err := s.cipherFor(stackFrom(r))
+	c, err := s.cipherFor(r.Context(), stackFrom(r))
 	if err != nil {
-		s.internalError(w, err)
+		s.keyServiceError(w, err)
 		return
 	}
 	// The CLI looks results up by the base64 encoding of each ciphertext.

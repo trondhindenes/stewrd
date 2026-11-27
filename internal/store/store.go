@@ -239,17 +239,19 @@ type Stack struct {
 	Tags         map[string]string
 	Version      int
 	ActiveUpdate string
-	DEK          []byte
+	DEK          []byte // the stack's data key, wrapped by DEKProvider
+	DEKProvider  string
 }
 
-const stackCols = `id, org, project, name, tags, version, active_update, dek`
+const stackCols = `id, org, project, name, tags, version, active_update, dek, dek_provider`
 
 type scanner interface{ Scan(...any) error }
 
 func scanStack(row scanner) (*Stack, error) {
 	var st Stack
 	var tags []byte
-	if err := row.Scan(&st.ID, &st.Org, &st.Project, &st.Name, &tags, &st.Version, &st.ActiveUpdate, &st.DEK); err != nil {
+	if err := row.Scan(&st.ID, &st.Org, &st.Project, &st.Name, &tags, &st.Version, &st.ActiveUpdate, &st.DEK,
+		&st.DEKProvider); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -288,8 +290,9 @@ func (s *Store) CreateStack(ctx context.Context, st *Stack, initialState []byte)
 	}
 	defer tx.Rollback()
 	_, err = tx.ExecContext(ctx,
-		`INSERT INTO stacks(id, org, project, name, tags, version, dek, created) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
-		st.ID, st.Org, st.Project, st.Name, tagsJSON(st.Tags), st.Version, st.DEK, time.Now().Unix())
+		`INSERT INTO stacks(id, org, project, name, tags, version, dek, dek_provider, created)
+		 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+		st.ID, st.Org, st.Project, st.Name, tagsJSON(st.Tags), st.Version, st.DEK, st.DEKProvider, time.Now().Unix())
 	if err != nil {
 		if isUniqueViolation(err) {
 			return ErrConflict
@@ -406,6 +409,44 @@ func (s *Store) RenameStack(ctx context.Context, id, newProject, newName string,
 	return nil
 }
 
+// WrappedKey is a stack's wrapped data key.
+type WrappedKey struct {
+	StackID  string
+	Provider string
+	Wrapped  []byte
+}
+
+// WrappedKeys lists every stack's wrapped data key whose provider isn't except.
+func (s *Store) WrappedKeys(ctx context.Context, except string) ([]WrappedKey, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, dek_provider, dek FROM stacks WHERE dek_provider <> $1
+		ORDER BY id`, except)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []WrappedKey
+	for rows.Next() {
+		var k WrappedKey
+		if err := rows.Scan(&k.StackID, &k.Provider, &k.Wrapped); err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+// ReplaceWrappedKey stores a re-wrapped data key, but only if the stack still has the old one
+// (so two concurrent rewraps can't lose a key). It reports whether it replaced it.
+func (s *Store) ReplaceWrappedKey(ctx context.Context, old WrappedKey, provider string, wrapped []byte) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE stacks SET dek=$1, dek_provider=$2
+		WHERE id=$3 AND dek_provider=$4 AND dek=$5`, wrapped, provider, old.StackID, old.Provider, old.Wrapped)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 func (s *Store) SetTags(ctx context.Context, id string, tags map[string]string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE stacks SET tags=$1 WHERE id=$2`, tagsJSON(tags), id)
 	return err
@@ -429,7 +470,7 @@ type StackListItem struct {
 
 func (s *Store) ListStacks(ctx context.Context, f StackListFilter) ([]StackListItem, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT s.id, s.org, s.project, s.name, s.tags, s.version, s.active_update, s.dek,
+		SELECT s.id, s.org, s.project, s.name, s.tags, s.version, s.active_update, s.dek, s.dek_provider,
 		       (SELECT MAX(end_time) FROM updates u WHERE u.stack_id=s.id AND u.kind<>'preview' AND u.end_time>0),
 		       (SELECT resource_count FROM updates u WHERE u.stack_id=s.id AND u.kind<>'preview' AND u.end_time>0
 		          ORDER BY u.version DESC LIMIT 1),
@@ -450,7 +491,7 @@ func (s *Store) ListStacks(ctx context.Context, f StackListFilter) ([]StackListI
 		var last, count sql.NullInt64
 		var lastOp string
 		if err := rows.Scan(&it.ID, &it.Org, &it.Project, &it.Name, &tags, &it.Version, &it.ActiveUpdate, &it.DEK,
-			&last, &count, &lastOp); err != nil {
+			&it.DEKProvider, &last, &count, &lastOp); err != nil {
 			return nil, err
 		}
 		it.LastKind, it.LastStatus, _ = strings.Cut(lastOp, ":")

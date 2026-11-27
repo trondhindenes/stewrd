@@ -79,14 +79,47 @@ Tokens are stored as SHA-256 hashes.
 | `STEWRD_PREVIEW_EVENT_RETENTION` / `-preview-event-retention` | `30d` | how long previews' step-by-step timelines are kept (`0` = forever) |
 | `STEWRD_UPDATE_EVENT_RETENTION` / `-update-event-retention` | `0` (forever) | the same for updates, refreshes, destroys and imports |
 | `STEWRD_DATA_DIR` / `-data` | `./data` | where the generated `master.key` file (and the default local checkpoint store) lives |
-| `STEWRD_MASTER_KEY` | (generated file) | base64 32-byte master key; takes precedence over `master.key` |
+| `STEWRD_KEY_PROVIDER` | `local` | where the master key comes from: `local`, `gcpkms://…` or `gcpsm://…` (see below) |
+| `STEWRD_PREVIOUS_KEY_PROVIDERS` | — | comma-separated providers kept only to read data keys they wrapped earlier |
+| `STEWRD_MASTER_KEY` | (generated file) | for `local`: base64 32-byte master key; takes precedence over `master.key` |
 | `STEWRD_USER` / `-user` | `admin` | login for the bootstrap token |
 | `STEWRD_BOOTSTRAP_TOKEN` | — | seed a known token instead of generating one (handy for CI) |
 | `STEWRD_ORGS` / `-orgs` | — | comma-separated orgs every user belongs to (plus their personal org) |
 | `STEWRD_DEFAULT_ORG` / `-default-org` | user login | org used when a stack name has no org |
 
-**Back up `master.key`** (or manage `STEWRD_MASTER_KEY` yourself). Without it, every secret in every
-stack is unrecoverable.
+## Secrets and the master key
+
+Each stack's secrets are encrypted with that stack's own data key. Data keys are stored wrapped by
+the installation's **master key**, which comes from a **key provider** (ADR 0003):
+
+| `STEWRD_KEY_PROVIDER` | What it is | GCP permission |
+|---|---|---|
+| `gcpkms://projects/P/locations/L/keyRings/R/cryptoKeys/K` | **Recommended.** Google Cloud KMS wraps and unwraps data keys; the master key never leaves KMS. Rotating the key in KMS needs nothing from stewrd. | `roles/cloudkms.cryptoKeyEncrypterDecrypter` on the key |
+| `gcpsm://projects/P/secrets/S[/versions/V]` | Google Secret Manager holds a 32-byte master key (raw or base64), read once at startup. Cheaper than KMS, but the key is then in stewrd's memory. | `roles/secretmanager.secretAccessor` on the secret |
+| `local` (default) | A `master.key` file in the data directory (or `STEWRD_MASTER_KEY`). Allowed, but stewrd warns at startup and shows a console banner. **Back the file up separately from the database**: without it every secret is unrecoverable. | — |
+
+Both GCP providers use Application Default Credentials, so Workload Identity works on GKE.
+
+Every wrapped data key records which provider wrapped it. **Moving from the local file to Cloud
+KMS:** set `STEWRD_KEY_PROVIDER=gcpkms://…` and restart. New stacks use KMS, and existing ones still
+work, because an existing `master.key` stays available for reading. Then run `stewrd keys rewrap`
+(with the same environment) to re-wrap every existing data key with KMS. It's safe to run while
+serving and to re-run. After that the old key is no longer needed; keep a backup until you're
+sure. To move away from any other provider, list it in `STEWRD_PREVIOUS_KEY_PROVIDERS` until the
+rewrap is done.
+
+**During a key provider outage:** each server caches unwrapped data keys for an hour, and keeps
+using a cached key past that (with a warning) while the provider is unreachable. So stacks in use
+keep working through a short outage. Requests that need a key not in the cache, such as creating a
+stack or the first request for a stack after a restart, fail with 503 until the provider is back,
+and the CLI retries them.
+
+**Verifying the GCP providers** (there's no emulator for KMS or Secret Manager): with credentials
+for a test project, create a key (`gcloud kms keyrings create stewrd --location europe-north1` and
+`gcloud kms keys create master --keyring stewrd --location europe-north1 --purpose encryption`),
+run `make run` with `STEWRD_KEY_PROVIDER=gcpkms://projects/<p>/locations/europe-north1/keyRings/stewrd/cryptoKeys/master`,
+then follow `docs/local-testing.md`: `pulumi config set --secret` and `pulumi up` must work, and
+stewrd's log shows `key provider active=gcpkms:…`.
 
 ## Web console
 

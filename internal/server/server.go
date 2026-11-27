@@ -32,6 +32,9 @@ type Config struct {
 	MaxBodyBytes int64
 	// LeaseDuration is the initial update lease; the CLI renews it while running.
 	LeaseDuration time.Duration
+	// KeyCacheTTL is how long an unwrapped data key is used before it's unwrapped again.
+	// Default 1h.
+	KeyCacheTTL time.Duration
 }
 
 type Server struct {
@@ -41,7 +44,7 @@ type Server struct {
 	log   *slog.Logger
 
 	dekMu    sync.Mutex
-	dekCache map[string]*keys.StackCipher
+	dekCache map[string]cachedCipher
 
 	draining atomic.Bool
 }
@@ -53,7 +56,10 @@ func New(cfg Config, st *store.Store, kr *keys.Keyring, log *slog.Logger) *Serve
 	if cfg.LeaseDuration == 0 {
 		cfg.LeaseDuration = 5 * time.Minute
 	}
-	return &Server{cfg: cfg, store: st, keys: kr, log: log, dekCache: map[string]*keys.StackCipher{}}
+	if cfg.KeyCacheTTL == 0 {
+		cfg.KeyCacheTTL = time.Hour
+	}
+	return &Server{cfg: cfg, store: st, keys: kr, log: log, dekCache: map[string]cachedCipher{}}
 }
 
 const stackPath = "/api/stacks/{org}/{project}/{stack}"

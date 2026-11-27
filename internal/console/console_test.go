@@ -433,3 +433,17 @@ func TestShutdownEndsOpenLiveStreams(t *testing.T) {
 		t.Fatal("live stream still open 3s after shutdown")
 	}
 }
+
+func TestWarningBannerIsShownToSignedInUsers(t *testing.T) {
+	f := setupFixture(t, Options{Warning: "The master key is in a local file"})
+	c := client(t)
+	if _, body := get(t, c, f.srv.URL+"/login"); strings.Contains(body, "master key is in a local file") {
+		t.Error("banner shown before sign-in")
+	}
+	if resp, err := c.PostForm(f.srv.URL+"/login", url.Values{"token": {"tok-alice"}}); err == nil {
+		resp.Body.Close()
+	}
+	if _, body := get(t, c, f.srv.URL+"/acme"); !strings.Contains(body, "master key is in a local file") {
+		t.Error("banner missing after sign-in")
+	}
+}

@@ -52,6 +52,9 @@ type Options struct {
 	// LiveFallbackPoll is how often a live view re-checks the database even without a
 	// notification (to notice expired leases, or a missed notification). Default 5s.
 	LiveFallbackPoll time.Duration
+	// Warning, if set, is shown as a banner on every page to signed-in users (e.g. "the master key
+	// is in a local file").
+	Warning string
 }
 
 func New(st *store.Store, orgsFor func(string) []string, log *slog.Logger, opts ...Options) (*Console, error) {
@@ -186,6 +189,9 @@ func (c *Console) logout(w http.ResponseWriter, r *http.Request) {
 // ---- rendering ----
 
 func (c *Console) render(w http.ResponseWriter, status int, page string, data map[string]any) {
+	if c.opts.Warning != "" && data["Viewer"] != nil {
+		data["Warning"] = c.opts.Warning
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := c.pages[page].ExecuteTemplate(w, "layout.html", data); err != nil {

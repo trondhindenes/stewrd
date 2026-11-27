@@ -3,10 +3,13 @@ module stewrd
 go 1.27.3
 
 require (
+	cloud.google.com/go/kms v1.37.0
+	cloud.google.com/go/secretmanager v1.24.0
 	cloud.google.com/go/storage v1.71.1
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/pulumi/pulumi/sdk/v3 v3.274.1
 	google.golang.org/api v0.317.0
+	google.golang.org/protobuf v1.36.12
 )
 
 require (
@@ -16,6 +19,7 @@ require (
 	cloud.google.com/go/auth/oauth2adapt v0.3.1 // indirect
 	cloud.google.com/go/compute/metadata v0.10.0 // indirect
 	cloud.google.com/go/iam v1.15.1 // indirect
+	cloud.google.com/go/longrunning v1.5.0 // indirect
 	cloud.google.com/go/monitoring v1.31.0 // indirect
 	github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/metric v0.63.0 // indirect
 	github.com/GoogleCloudPlatform/opentelemetry-operations-go/internal/resourcemapping v0.63.0 // indirect
@@ -71,7 +75,6 @@ require (
 	google.golang.org/genproto/googleapis/api v0.0.0-20261118221215-c8830f628b3f // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261118221215-c8830f628b3f // indirect
 	google.golang.org/grpc v1.85.0 // indirect
-	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 	lukechampine.com/frand v1.4.2 // indirect
 )

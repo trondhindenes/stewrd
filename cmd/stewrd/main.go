@@ -50,8 +50,10 @@ func run(args []string) error {
 		return serve(args)
 	case "token":
 		return token(args)
+	case "keys":
+		return keysCmd(args)
 	default:
-		return fmt.Errorf("unknown command %q (want serve | token create)", cmd)
+		return fmt.Errorf("unknown command %q (want serve | token create | keys rewrap)", cmd)
 	}
 }
 
@@ -123,9 +125,16 @@ func serve(args []string) error {
 	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
 		return err
 	}
-	kr, err := keys.LoadMaster(os.Getenv("STEWRD_MASTER_KEY"), *dataDir)
+	kr, err := loadKeyring(context.Background(), *dataDir)
 	if err != nil {
 		return err
+	}
+	if kr.IsLocal() {
+		log.Warn("SECURITY: the master key that protects every stack's secrets is in a local file (" +
+			filepath.Join(*dataDir, "master.key") + "). Back it up separately from the database, or set " +
+			"STEWRD_KEY_PROVIDER=gcpkms://… to keep it in Cloud KMS.")
+	} else {
+		log.Info("key provider", "active", kr.Active().ID())
 	}
 
 	ctx := context.Background()
@@ -162,7 +171,12 @@ func serve(args []string) error {
 	var consoleHandler http.Handler
 	var con *console.Console
 	if !*noConsole {
-		con, err = console.New(st, srv.OrgsFor, log)
+		var copts console.Options
+		if kr.IsLocal() {
+			copts.Warning = "The master key protecting every secret is stored in a local file on the server. " +
+				"Back it up, or move it to a key service (see the README)."
+		}
+		con, err = console.New(st, srv.OrgsFor, log, copts)
 		if err != nil {
 			return err
 		}
@@ -257,4 +271,65 @@ func envDuration(key string, def time.Duration) time.Duration {
 		}
 	}
 	return def
+}
+
+// loadKeyring builds the keyring from STEWRD_KEY_PROVIDER (the active provider, default "local")
+// and STEWRD_PREVIOUS_KEY_PROVIDERS (comma-separated providers kept for unwrapping older keys).
+// A local master key file that already exists is always kept available for unwrapping.
+func loadKeyring(ctx context.Context, dataDir string) (*keys.Keyring, error) {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, err
+	}
+	envKey := os.Getenv("STEWRD_MASTER_KEY")
+	activeSpec := env("STEWRD_KEY_PROVIDER", "local")
+	active, err := keys.Open(ctx, activeSpec, envKey, dataDir)
+	if err != nil {
+		return nil, fmt.Errorf("key provider %s: %w", activeSpec, err)
+	}
+	var others []keys.Provider
+	for _, spec := range strings.Split(os.Getenv("STEWRD_PREVIOUS_KEY_PROVIDERS"), ",") {
+		if spec = strings.TrimSpace(spec); spec != "" {
+			p, err := keys.Open(ctx, spec, envKey, dataDir)
+			if err != nil {
+				return nil, fmt.Errorf("previous key provider %s: %w", spec, err)
+			}
+			others = append(others, p)
+		}
+	}
+	if activeSpec != "local" && keys.LocalKeyExists(envKey, dataDir) {
+		p, err := keys.LoadLocal(envKey, dataDir)
+		if err != nil {
+			return nil, err
+		}
+		others = append(others, p)
+	}
+	return keys.NewKeyring(active, others...), nil
+}
+
+func keysCmd(args []string) error {
+	if len(args) == 0 || args[0] != "rewrap" {
+		return errors.New("usage: stewrd keys rewrap   (re-wraps every data key with STEWRD_KEY_PROVIDER)")
+	}
+	fs := flag.NewFlagSet("keys rewrap", flag.ExitOnError)
+	var sc storeConfig
+	sc.flags(fs)
+	_ = fs.Parse(args[1:])
+
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	ctx := context.Background()
+	kr, err := loadKeyring(ctx, sc.dataDir)
+	if err != nil {
+		return err
+	}
+	st, err := openStore(sc, log)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	moved, err := server.RewrapDataKeys(ctx, st, kr, log)
+	if err != nil {
+		return fmt.Errorf("after moving %d keys: %w", moved, err)
+	}
+	fmt.Printf("moved %d data keys to %s\n", moved, kr.Active().ID())
+	return nil
 }

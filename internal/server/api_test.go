@@ -18,6 +18,7 @@ import (
 
 	"stewrd/internal/blob"
 	"stewrd/internal/keys"
+	"stewrd/internal/keys/keystest"
 	"stewrd/internal/server"
 	"stewrd/internal/store"
 	"stewrd/internal/testdb"
@@ -39,6 +40,8 @@ type env struct {
 type envOpts struct {
 	lease        time.Duration
 	keepVersions int
+	keyring      *keys.Keyring // default: a local key file shared by all servers
+	keyCacheTTL  time.Duration
 }
 
 func newEnv(t *testing.T, opts ...envOpts) *env {
@@ -74,12 +77,17 @@ func (e *env) openStore() *store.Store {
 // addServer starts another app server against the same database.
 func (e *env) addServer(o envOpts) *httptest.Server {
 	e.t.Helper()
-	kr, err := keys.LoadMaster("", e.master)
-	if err != nil {
-		e.t.Fatal(err)
+	kr := o.keyring
+	if kr == nil {
+		local, err := keys.LoadLocal("", e.master)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		kr = keys.NewKeyring(local)
 	}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv := server.New(server.Config{Orgs: []string{"acme"}, LeaseDuration: o.lease}, e.openStore(), kr, log)
+	srv := server.New(server.Config{Orgs: []string{"acme"}, LeaseDuration: o.lease, KeyCacheTTL: o.keyCacheTTL},
+		e.openStore(), kr, log)
 	hs := httptest.NewServer(srv.Handler(nil))
 	e.t.Cleanup(hs.Close)
 	e.srvs = append(e.srvs, hs)
@@ -402,5 +410,85 @@ func TestHealthAndReadiness(t *testing.T) {
 	}
 	if code := e.call(0, "GET", "/healthz", "", nil, nil); code != 200 {
 		t.Fatalf("healthz while draining: got %d, want 200", code)
+	}
+}
+
+func (e *env) encrypt(i int, stack, plaintext string) []byte {
+	e.t.Helper()
+	var enc apitype.EncryptValueResponse
+	if code := e.call(i, "POST", stack+"/encrypt", tok(testToken), apitype.EncryptValueRequest{Plaintext: []byte(plaintext)}, &enc); code != 200 {
+		e.t.Fatalf("encrypt: %d", code)
+	}
+	return enc.Ciphertext
+}
+
+func (e *env) decrypt(i int, stack string, ct []byte) (string, int) {
+	e.t.Helper()
+	var dec apitype.DecryptValueResponse
+	code := e.call(i, "POST", stack+"/decrypt", tok(testToken), apitype.DecryptValueRequest{Ciphertext: ct}, &dec)
+	return string(dec.Plaintext), code
+}
+
+func TestSecretsSurviveMovingToANewKeyProvider(t *testing.T) {
+	ctx := context.Background()
+	oldP, newP := keystest.NewFake("old-provider"), keystest.NewFake("new-provider")
+	e := newEnv(t, envOpts{keyring: keys.NewKeyring(oldP)})
+	stack := e.createStack("dev")
+	ct := e.encrypt(0, stack, "hunter2")
+
+	// Switch the active provider, keeping the old one configured for existing keys.
+	e.addServer(envOpts{keyring: keys.NewKeyring(newP, oldP)})
+	if pt, code := e.decrypt(1, stack, ct); code != 200 || pt != "hunter2" {
+		t.Fatalf("decrypt after switching providers (%d): %q", code, pt)
+	}
+
+	// Rewrap every data key with the new provider; after that the old one can be removed.
+	moved, err := server.RewrapDataKeys(ctx, e.openStore(), keys.NewKeyring(newP, oldP), nil)
+	if err != nil || moved != 1 {
+		t.Fatalf("rewrap: moved %d, err %v", moved, err)
+	}
+	e.addServer(envOpts{keyring: keys.NewKeyring(newP)})
+	if pt, code := e.decrypt(2, stack, ct); code != 200 || pt != "hunter2" {
+		t.Fatalf("decrypt with only the new provider (%d): %q", code, pt)
+	}
+	if again, _ := server.RewrapDataKeys(ctx, e.openStore(), keys.NewKeyring(newP), nil); again != 0 {
+		t.Fatalf("second rewrap moved %d keys, want 0", again)
+	}
+}
+
+func TestShortKeyServiceOutageDoesNotBreakSecrets(t *testing.T) {
+	kms := keystest.NewFake("kms")
+	e := newEnv(t, envOpts{keyring: keys.NewKeyring(kms), keyCacheTTL: 200 * time.Millisecond})
+	stack := e.createStack("dev")
+	ct := e.encrypt(0, stack, "hunter2") // unwraps the data key into the cache
+
+	kms.SetDown(true)
+	if pt, code := e.decrypt(0, stack, ct); code != 200 || pt != "hunter2" {
+		t.Fatalf("decrypt during outage, cache fresh (%d): %q", code, pt)
+	}
+	time.Sleep(300 * time.Millisecond) // cache entry now stale, key service still down
+	if pt, code := e.decrypt(0, stack, ct); code != 200 || pt != "hunter2" {
+		t.Fatalf("decrypt during outage, cache stale (%d): %q", code, pt)
+	}
+	// A stack whose key isn't cached can't be served until the key service is back.
+	if code := e.call(0, "POST", "/api/stacks/acme/web", tok(testToken), apitype.CreateStackRequest{StackName: "new"}, nil); code != 503 {
+		t.Fatalf("creating a stack during the outage: got %d, want 503", code)
+	}
+	kms.SetDown(false)
+	if code := e.call(0, "POST", "/api/stacks/acme/web", tok(testToken), apitype.CreateStackRequest{StackName: "new"}, nil); code != 200 {
+		t.Fatalf("creating a stack after the outage: %d", code)
+	}
+}
+
+func TestDataKeysAreUnwrappedOncePerServerNotPerSecret(t *testing.T) {
+	kms := keystest.NewFake("kms")
+	e := newEnv(t, envOpts{keyring: keys.NewKeyring(kms)})
+	stack := e.createStack("dev")
+	before := kms.Calls()
+	for i := 0; i < 20; i++ {
+		e.encrypt(0, stack, "v")
+	}
+	if n := kms.Calls() - before; n > 1 {
+		t.Fatalf("20 encryptions made %d key service calls, want at most 1", n)
 	}
 }

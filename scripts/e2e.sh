@@ -136,6 +136,12 @@ pass "console pages render"
 curl -s -b "$JAR" "$URL/acme/demo/prod/resources" | grep -q "$PET" && pass "console lists resources" || fail "console resources"
 if curl -s -b "$JAR" "$URL/acme/demo/prod" | grep -q hunter2; then fail "console leaked a secret"; else pass "console masks secrets"; fi
 
+step "keys rewrap"
+out=$(STEWRD_DATABASE_URL="postgres://stewrd:stewrd@127.0.0.1:$PG_PORT/$DB?sslmode=disable" \
+  STEWRD_CHECKPOINT_STORE="gs://stewrd-dev/$DB/" STEWRD_DATA_DIR=$WORK/data "$WORK/stewrd" keys rewrap 2>/dev/null)
+echo "$out" | grep -q '^moved 0 data keys to local:' && pass "keys rewrap: nothing to move" || fail "keys rewrap: $out"
+[ "$(pulumi config get mySecret)" = hunter2 ] && pass "secrets still readable after rewrap" || fail "secret after rewrap"
+
 step "destroy / rm"
 if pulumi stack rm --yes >/dev/null 2>&1; then fail "rm with resources succeeded"; else pass "rm refused while resources exist"; fi
 pulumi destroy --yes >/dev/null && pass destroy || fail destroy
