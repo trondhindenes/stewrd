@@ -293,8 +293,25 @@ PORT=8080 make e2e   # fresh server, throwaway database and isolated PULUMI_HOME
 The e2e script covers: login/whoami, `config set --secret`, up, secret outputs, locking (409) and
 `pulumi cancel`, export/import, refresh, preview, tags, `stack ls --tag`, history,
 `export --version`, rename (secrets still decrypt), `rm` refused while resources exist, destroy, and
-`stack rm`, plus console sign-in, pages and secret masking. At the end it lists any routes the CLI called that the server doesn't handle.
-It was last run green against pulumi CLI v3.274.1.
+`stack rm`, plus console sign-in, pages and secret masking, access levels, key rotation and
+re-encryption, and delta checkpoints. It fails if the CLI called any route the server doesn't
+handle (logged as `unhandled route`).
+
+### Supported pulumi CLI versions
+
+stewrd supports pulumi CLI releases from the last three months (ADR 0002). The pulumi CLI's API to
+the backend is private and unversioned, and new releases sometimes add calls, so compatibility is
+tested, not assumed:
+
+```sh
+PORT=8080 scripts/cli-matrix.sh                    # latest release + the newest ones ≥30 and ≥60 days old
+PORT=8080 scripts/cli-matrix.sh v3.278.0 v3.272.0  # specific versions
+```
+
+It downloads the CLI tarballs from get.pulumi.com into `~/.cache/stewrd/pulumi-cli` (override with
+`PULUMI_CLI_CACHE`) and runs `scripts/e2e.sh` with each one. Older releases aren't tested. A weekly
+GitHub Actions workflow (`.github/workflows/cli-compat.yml`) runs it against the newest release, and
+opens an issue when it fails. It takes effect once the repository has a GitHub remote.
 
 ## How it works
 
@@ -343,5 +360,5 @@ It was last run green against pulumi CLI v3.274.1.
   this if stacks with tens of thousands of resources become common.
 - No TLS: put it behind a reverse proxy.
 - The API is private and unversioned on Pulumi's side, and new CLI versions may call new routes.
-  Pin the CLI version and re-run `scripts/e2e.sh` when upgrading.
+  Use a CLI release from the supported window (see "Supported pulumi CLI versions").
 - Licensing: Pulumi sells a self-hosted Pulumi Cloud. Check its terms before commercial use.

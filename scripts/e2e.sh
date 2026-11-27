@@ -20,6 +20,7 @@ fail() { printf '  \033[31mFAIL\033[0m %s\n' "$*"; echo "server log: $WORK/serve
 step() { printf '\n== %s\n' "$*"; }
 
 cd "$ROOT"
+echo "pulumi CLI: $(command -v pulumi) $(pulumi version)"
 go build -o "$WORK/stewrd" ./cmd/stewrd
 
 # A throwaway database in the compose Postgres, removed again on exit.
@@ -198,6 +199,8 @@ grep -q 'path=/api/stacks/acme/demo/[a-z]*/batch-encrypt' "$WORK/server.log" \
   && pass "the CLI used batch encryption" || pass "batch encryption not needed by this run"
 
 step "unhandled routes the CLI called"
-grep 'unhandled route' "$WORK/server.log" | sed -E 's/.*method=([A-Z]+) path=([^ ]+).*/  \1 \2/' | sort -u || true
+UNHANDLED=$(grep 'unhandled route' "$WORK/server.log" | sed -E 's/.*method=([A-Z]+) path=([^ ]+).*/  \1 \2/' | sort -u || true)
+[ -z "$UNHANDLED" ] && pass "none" || fail "the CLI called routes stewrd doesn't handle:
+$UNHANDLED"
 
 printf '\nall checks passed (work dir: %s)\n' "$WORK"
