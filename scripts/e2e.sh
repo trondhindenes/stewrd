@@ -34,7 +34,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Checkpoints go to the compose GCS stand-in, under a prefix of their own.
+export STORAGE_EMULATOR_HOST="http://127.0.0.1:${STEWRD_GCS_PORT:-54443}"
+curl -sf -o /dev/null -X POST "$STORAGE_EMULATOR_HOST/storage/v1/b?project=dev" \
+  -H 'Content-Type: application/json' -d '{"name":"stewrd-dev"}' || true
+
 STEWRD_DATABASE_URL="postgres://stewrd:stewrd@127.0.0.1:$PG_PORT/$DB?sslmode=disable" \
+STEWRD_CHECKPOINT_STORE="gs://stewrd-dev/$DB/" \
 STEWRD_DATA_DIR=$WORK/data STEWRD_BOOTSTRAP_TOKEN=$TOKEN STEWRD_USER=tester STEWRD_ORGS=acme \
   "$WORK/stewrd" serve -addr "127.0.0.1:$PORT" >"$WORK/server.log" 2>&1 &
 SERVER_PID=$!

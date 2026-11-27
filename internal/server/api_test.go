@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/pulumi/pulumi/sdk/v3/go/common/apitype"
 
+	"stewrd/internal/blob"
 	"stewrd/internal/keys"
 	"stewrd/internal/server"
 	"stewrd/internal/store"
@@ -28,21 +30,28 @@ type env struct {
 	t      *testing.T
 	dsn    string
 	master string
+	blobs  blob.Store
+	opts   envOpts
 	srvs   []*httptest.Server
 }
 
 type envOpts struct {
-	lease time.Duration
+	lease        time.Duration
+	keepVersions int
 }
 
 func newEnv(t *testing.T, opts ...envOpts) *env {
 	t.Helper()
 	e := &env{t: t, dsn: testdb.New(t), master: t.TempDir()}
-	o := envOpts{}
 	if len(opts) > 0 {
-		o = opts[0]
+		e.opts = opts[0]
 	}
-	e.addServer(o)
+	b, err := blob.Open(context.Background(), "file://"+t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.blobs = b
+	e.addServer(e.opts)
 	st := e.openStore()
 	if err := st.AddToken(context.Background(), "alice", "test", testToken); err != nil {
 		t.Fatal(err)
@@ -52,7 +61,8 @@ func newEnv(t *testing.T, opts ...envOpts) *env {
 
 func (e *env) openStore() *store.Store {
 	e.t.Helper()
-	st, err := store.Open(context.Background(), e.dsn)
+	st, err := store.Open(context.Background(), e.dsn,
+		store.Options{Blobs: e.blobs, KeepVersions: e.opts.keepVersions})
 	if err != nil {
 		e.t.Fatalf("opening store: %v", err)
 	}
@@ -228,3 +238,106 @@ func TestCheckpointRoundTripsThroughExport(t *testing.T) {
 	}
 }
 
+// startUpdate creates and starts an update, returning its ID and lease header.
+func (e *env) startUpdate(stack string) (id, lease string) {
+	e.t.Helper()
+	id = e.createUpdate(0, stack)
+	var started apitype.StartUpdateResponse
+	if code := e.call(0, "POST", stack+"/update/"+id, tok(testToken), apitype.StartUpdateRequest{}, &started); code != 200 {
+		e.t.Fatalf("start update: %d", code)
+	}
+	return id, "update-token " + started.Token
+}
+
+func (e *env) checkpoint(stack, id, lease, marker string) {
+	e.t.Helper()
+	dep := json.RawMessage(`{"resources":[{"urn":"urn:pulumi:dev::web::pulumi:pulumi:Stack::web-dev","custom":false,"type":"pulumi:pulumi:Stack","outputs":{"marker":"` + marker + `"}}]}`)
+	if code := e.call(0, "PATCH", stack+"/update/"+id+"/checkpoint", lease,
+		apitype.PatchUpdateCheckpointRequest{Version: 3, Deployment: dep}, nil); code >= 300 {
+		e.t.Fatalf("checkpoint: %d", code)
+	}
+}
+
+func (e *env) complete(stack, id, lease string) {
+	e.t.Helper()
+	if code := e.call(0, "POST", stack+"/update/"+id+"/complete", lease,
+		apitype.CompleteUpdateRequest{Status: apitype.StatusSucceeded}, nil); code >= 300 {
+		e.t.Fatalf("complete: %d", code)
+	}
+}
+
+// exported returns the stack's exported deployment (at version v, or latest if v<0) and the
+// HTTP status.
+func (e *env) exported(stack string, v int) (string, int) {
+	e.t.Helper()
+	path := stack + "/export"
+	if v >= 0 {
+		path += "/" + strconv.Itoa(v)
+	}
+	var ud apitype.UntypedDeployment
+	code := e.call(0, "GET", path, tok(testToken), nil, &ud)
+	return string(ud.Deployment), code
+}
+
+func (e *env) objects() []string {
+	e.t.Helper()
+	keys, err := e.blobs.List(context.Background(), "")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return keys
+}
+
+func TestInProgressCheckpointsOnlyBecomeAnObjectWhenTheUpdateCompletes(t *testing.T) {
+	e := newEnv(t)
+	stack := e.createStack("dev")
+	id, lease := e.startUpdate(stack)
+	for i := 0; i < 5; i++ {
+		e.checkpoint(stack, id, lease, "step-"+strconv.Itoa(i))
+	}
+	if objs := e.objects(); len(objs) != 0 {
+		t.Fatalf("objects before completion: %v", objs)
+	}
+	e.complete(stack, id, lease)
+	if objs := e.objects(); len(objs) != 1 {
+		t.Fatalf("objects after completion: %v, want exactly 1", objs)
+	}
+	if dep, _ := e.exported(stack, -1); !strings.Contains(dep, "step-4") {
+		t.Fatalf("export after completion: %s", dep)
+	}
+}
+
+func TestAbandonedUpdatesLastCheckpointSurvivesLeaseTakeover(t *testing.T) {
+	e := newEnv(t, envOpts{lease: time.Second})
+	stack := e.createStack("dev")
+	id, lease := e.startUpdate(stack)
+	e.checkpoint(stack, id, lease, "created-before-crash")
+	// The CLI crashes here: no complete, no lease renewal.
+	time.Sleep(2100 * time.Millisecond)
+
+	e.startUpdate(stack) // takes over the expired lease
+	if dep, code := e.exported(stack, -1); code != 200 || !strings.Contains(dep, "created-before-crash") {
+		t.Fatalf("export after takeover (%d): %s", code, dep)
+	}
+}
+
+func TestOnlyTheConfiguredNumberOfVersionsIsKept(t *testing.T) {
+	e := newEnv(t, envOpts{keepVersions: 2})
+	stack := e.createStack("dev")
+	for i := 1; i <= 3; i++ {
+		id, lease := e.startUpdate(stack)
+		e.checkpoint(stack, id, lease, "v"+strconv.Itoa(i))
+		e.complete(stack, id, lease)
+	}
+	if _, code := e.exported(stack, 1); code != 404 {
+		t.Fatalf("export of pruned version 1: got %d, want 404", code)
+	}
+	for v := 2; v <= 3; v++ {
+		if dep, code := e.exported(stack, v); code != 200 || !strings.Contains(dep, "v"+strconv.Itoa(v)) {
+			t.Fatalf("export of version %d (%d): %s", v, code, dep)
+		}
+	}
+	if objs := e.objects(); len(objs) != 2 {
+		t.Fatalf("objects: %v, want 2", objs)
+	}
+}

@@ -1,13 +1,19 @@
 # Local development. Ports are overridable, e.g. `make dev STEWRD_PG_PORT=5544`.
 STEWRD_PG_PORT ?= 55432
-export STEWRD_PG_PORT
+STEWRD_GCS_PORT ?= 54443
+export STEWRD_PG_PORT STEWRD_GCS_PORT
 DATABASE_URL = postgres://stewrd:stewrd@127.0.0.1:$(STEWRD_PG_PORT)/stewrd?sslmode=disable
+# The Google Cloud Storage client talks to the compose stand-in when this is set.
+export STORAGE_EMULATOR_HOST = http://127.0.0.1:$(STEWRD_GCS_PORT)
+DEV_BUCKET = stewrd-dev
 
 .PHONY: dev down build test e2e run
 
 ## dev: start Postgres (and the other local dependencies) with Docker Compose
 dev:
 	docker compose up -d --wait
+	@curl -sf -o /dev/null -X POST "$(STORAGE_EMULATOR_HOST)/storage/v1/b?project=dev" \
+		-H 'Content-Type: application/json' -d '{"name":"$(DEV_BUCKET)"}' || true
 
 ## down: stop the local dependencies (add -v by hand to also delete their data)
 down:
@@ -26,5 +32,6 @@ e2e: dev
 
 ## run: run the server against the compose Postgres, with a known dev token
 run: dev build
-	STEWRD_DATABASE_URL='$(DATABASE_URL)' STEWRD_BOOTSTRAP_TOKEN=local-test-token \
+	STEWRD_DATABASE_URL='$(DATABASE_URL)' STEWRD_CHECKPOINT_STORE=gs://$(DEV_BUCKET)/local/ \
+	STEWRD_BOOTSTRAP_TOKEN=local-test-token \
 	STEWRD_USER=me STEWRD_ORGS=demo-org ./bin/stewrd serve -addr 127.0.0.1:$${PORT:-8080}

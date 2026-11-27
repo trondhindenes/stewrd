@@ -15,18 +15,18 @@ In terminal 1, from the repo root:
 make run
 ```
 
-This starts Postgres with Docker Compose (`make dev`), builds stewrd, and runs it on
-`127.0.0.1:8080` with these settings:
+This starts Postgres and a stand-in for Google Cloud Storage with Docker Compose (`make dev`),
+builds stewrd, and runs it on `127.0.0.1:8080` with these settings:
 
 - `STEWRD_USER` is your login. You also get a personal org with the same name (`me`).
 - `STEWRD_ORGS` adds a shared org, `demo-org`, which this guide uses.
 - `STEWRD_BOOTSTRAP_TOKEN` sets a known access token. If you leave it out, the server makes a random
   token on first start and prints it once in its log.
-- State lives in the compose Postgres, and the generated `master.key` in `./data`. To start
+- State lives in the compose Postgres and GCS stand-in, and the generated `master.key` in `./data`. To start
   over, stop the server, run `docker compose down -v` (this deletes the database) and delete
   `./data`.
-- Port 8080 or 55432 taken? Use `make run PORT=8090 STEWRD_PG_PORT=5544`, and change the URLs
-  below to match.
+- Port 8080, 55432 or 54443 taken? Use e.g. `make run PORT=8090 STEWRD_PG_PORT=5544
+  STEWRD_GCS_PORT=4443`, and change the URLs below to match.
 
 Leave it running. Every request the CLI makes shows up in this terminal's log.
 

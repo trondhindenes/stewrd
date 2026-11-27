@@ -23,5 +23,16 @@ services:
       timeout: 3s
       retries: 30
 
+  # Stand-in for Google Cloud Storage, where checkpoints are kept. stewrd talks to it when
+  # STORAGE_EMULATOR_HOST is set (as `make run` and `make test` do).
+  gcs:
+    image: fsouza/fake-gcs-server:1.52.2
+    command: ["-scheme", "http", "-port", "4443", "-public-host", "127.0.0.1:${STEWRD_GCS_PORT:-54443}", "-backend", "filesystem", "-filesystem-root", "/storage"]
+    ports:
+      - "127.0.0.1:${STEWRD_GCS_PORT:-54443}:4443"
+    volumes:
+      - gcs:/storage
+
 volumes:
   postgres:
+  gcs:

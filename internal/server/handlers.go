@@ -255,6 +255,10 @@ func (s *Server) exportStack(w http.ResponseWriter, r *http.Request) {
 	}
 	b, _, err := s.store.LatestCheckpoint(r.Context(), st.ID, maxVersion)
 	if errors.Is(err, store.ErrNotFound) {
+		if maxVersion > 0 {
+			writeError(w, http.StatusNotFound, "Not Found: this version's checkpoint is no longer kept")
+			return
+		}
 		b = emptyDeployment
 	} else if err != nil {
 		s.internalError(w, err)

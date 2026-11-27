@@ -13,13 +13,16 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"stewrd/internal/blob"
 )
 
 var (
@@ -28,7 +31,21 @@ var (
 )
 
 type Store struct {
-	db *sql.DB
+	db           *sql.DB
+	blobs        blob.Store
+	keepVersions int
+	log          *slog.Logger
+}
+
+// Options configures a Store.
+type Options struct {
+	// Blobs holds checkpoint contents. Required.
+	Blobs blob.Store
+	// KeepVersions is how many of each stack's newest versions keep their checkpoint; older ones
+	// are deleted. 0 keeps every version.
+	KeepVersions int
+	// Log receives non-fatal errors, such as failing to delete an unused object. Optional.
+	Log *slog.Logger
 }
 
 //go:embed migrations/*.sql
@@ -39,7 +56,13 @@ var migrationFS embed.FS
 const migrationLock = 0x5354455752440001
 
 // Open connects to Postgres at dsn and applies any pending schema migrations.
-func Open(ctx context.Context, dsn string) (*Store, error) {
+func Open(ctx context.Context, dsn string, opts Options) (*Store, error) {
+	if opts.Blobs == nil {
+		return nil, errors.New("store: a blob store for checkpoints is required")
+	}
+	if opts.Log == nil {
+		opts.Log = slog.New(slog.DiscardHandler)
+	}
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		return nil, err
@@ -52,7 +75,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("connecting to Postgres: %w", err)
 	}
-	s := &Store{db: db}
+	s := &Store{db: db, blobs: opts.Blobs, keepVersions: opts.KeepVersions, log: opts.Log}
 	if err := s.migrate(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrating schema: %w", err)
@@ -255,17 +278,53 @@ func (s *Store) CreateStack(ctx context.Context, st *Stack, initialState []byte)
 		return err
 	}
 	if initialState != nil {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO checkpoints(stack_id, version, deployment) VALUES($1,$2,$3)`,
-			st.ID, st.Version, initialState); err != nil {
+		if err := s.putCheckpoint(ctx, tx, st.ID, st.Version, initialState); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
+// DeleteStack deletes a stack, its history and its checkpoint objects.
 func (s *Store) DeleteStack(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM stacks WHERE id=$1`, id)
-	return err
+	keys, err := s.objectKeys(ctx, id)
+	if err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM stacks WHERE id=$1`, id); err != nil {
+		return err
+	}
+	s.gc(ctx, keys)
+	return nil
+}
+
+func (s *Store) objectKeys(ctx context.Context, stackID string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT object_key FROM checkpoints
+		WHERE stack_id=$1 AND object_key IS NOT NULL`, stackID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var keys []string
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			return nil, err
+		}
+		keys = append(keys, k)
+	}
+	return keys, rows.Err()
+}
+
+// gc deletes now-unused checkpoint objects after a commit, logging (not returning) failures:
+// a leftover object is garbage, not lost data.
+func (s *Store) gc(ctx context.Context, keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	if err := s.collect(ctx, keys); err != nil {
+		s.log.Warn("could not delete unused checkpoint objects", "err", err)
+	}
 }
 
 // RenameStack renames a stack and passes every stored checkpoint through rewrite, in one
@@ -284,35 +343,48 @@ func (s *Store) RenameStack(ctx context.Context, id, newProject, newName string,
 		}
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT version, deployment FROM checkpoints WHERE stack_id=$1`, id)
+	rows, err := tx.QueryContext(ctx, `SELECT version, deployment, object_key FROM checkpoints WHERE stack_id=$1`, id)
 	if err != nil {
 		return err
 	}
 	type cp struct {
-		v int
-		b []byte
+		v   int
+		b   []byte
+		key sql.NullString
 	}
 	var cps []cp
 	for rows.Next() {
 		var c cp
-		if err := rows.Scan(&c.v, &c.b); err != nil {
+		if err := rows.Scan(&c.v, &c.b, &c.key); err != nil {
 			rows.Close()
 			return err
 		}
 		cps = append(cps, c)
 	}
 	rows.Close()
+	// Objects are immutable, so each rewritten checkpoint becomes a new object.
+	var old []string
 	for _, c := range cps {
-		nb, err := rewrite(c.b)
+		b, err := s.readCheckpoint(ctx, c.b, c.key)
+		if err != nil {
+			return err
+		}
+		nb, err := rewrite(b)
 		if err != nil {
 			return fmt.Errorf("rewriting checkpoint v%d: %w", c.v, err)
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE checkpoints SET deployment=$1 WHERE stack_id=$2 AND version=$3`,
-			nb, id, c.v); err != nil {
+		if err := s.putCheckpoint(ctx, tx, id, c.v, nb); err != nil {
 			return err
 		}
+		if c.key.Valid {
+			old = append(old, c.key.String)
+		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.gc(ctx, old)
+	return nil
 }
 
 func (s *Store) SetTags(ctx context.Context, id string, tags map[string]string) error {
@@ -376,23 +448,6 @@ func (s *Store) ListStacks(ctx context.Context, f StackListFilter) ([]StackListI
 		out = append(out, it)
 	}
 	return out, rows.Err()
-}
-
-// ---- checkpoints ----
-
-// LatestCheckpoint returns the newest checkpoint at or below maxVersion (maxVersion<0 means any).
-func (s *Store) LatestCheckpoint(ctx context.Context, stackID string, maxVersion int) ([]byte, int, error) {
-	var b []byte
-	var v int
-	if maxVersion < 0 {
-		maxVersion = 1<<31 - 1
-	}
-	err := s.db.QueryRowContext(ctx, `SELECT deployment, version FROM checkpoints
-		WHERE stack_id=$1 AND version<=$2 ORDER BY version DESC LIMIT 1`, stackID, maxVersion).Scan(&b, &v)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, 0, ErrNotFound
-	}
-	return b, v, err
 }
 
 // ---- operations ("updates" in the CLI's API) ----
@@ -510,6 +565,12 @@ func leaseHeld(ctx context.Context, tx *sql.Tx, st *Stack, now int64) (bool, err
 func (s *Store) StartUpdate(ctx context.Context, stackID, updateID string, tags map[string]string,
 	lease time.Duration,
 ) (version int, token string, expires int64, err error) {
+	var garbage []string
+	defer func() {
+		if err == nil {
+			s.gc(ctx, garbage)
+		}
+	}()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, "", 0, err
@@ -537,9 +598,13 @@ func (s *Store) StartUpdate(ctx context.Context, stackID, updateID string, tags 
 		if held {
 			return 0, "", 0, fmt.Errorf("%w: another update is currently in progress", ErrConflict)
 		}
-		// Stale lease: the previous holder stopped renewing it.
-		if _, err := tx.ExecContext(ctx, `UPDATE updates SET status='failed', end_time=$1, lease_hash=''
-			WHERE id=$2 AND status='running'`, now.Unix(), st.ActiveUpdate); err != nil {
+		// Stale lease: the previous holder stopped renewing it. Its last checkpoint is what the CLI
+		// believed was saved, so it becomes that operation's version before we move on.
+		garbage, err = s.abandon(ctx, tx, st, now.Unix())
+		if err != nil {
+			return 0, "", 0, err
+		}
+		if st, err = lockStack(ctx, tx, stackID); err != nil {
 			return 0, "", 0, err
 		}
 	}
@@ -566,6 +631,28 @@ func (s *Store) StartUpdate(ctx context.Context, stackID, updateID string, tags 
 	return version, token, expires, tx.Commit()
 }
 
+// abandon marks the stack's running operation, whose lease has expired, as failed. For a
+// non-preview operation its last checkpoint becomes its version, as if it had completed.
+func (s *Store) abandon(ctx context.Context, tx *sql.Tx, st *Stack, now int64) ([]string, error) {
+	var kind string
+	var version int
+	err := tx.QueryRowContext(ctx, `UPDATE updates SET status='failed', end_time=$1, lease_hash='', lease_expires=0
+		WHERE id=$2 AND status='running' RETURNING kind, version`, now, st.ActiveUpdate).Scan(&kind, &version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil || kind == "preview" {
+		return nil, err
+	}
+	garbage, err := s.finalize(ctx, tx, st.ActiveUpdate, st.ID, version)
+	if err != nil {
+		return nil, err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE stacks SET version=GREATEST(version, $1), active_update='' WHERE id=$2`,
+		version, st.ID)
+	return garbage, err
+}
+
 // RenewLease extends the operation's lease; the token stays the same.
 func (s *Store) RenewLease(ctx context.Context, updateID string, d time.Duration) (int64, error) {
 	exp := time.Now().Add(d).Unix()
@@ -578,13 +665,6 @@ func (s *Store) RenewLease(ctx context.Context, updateID string, d time.Duration
 		return 0, ErrConflict
 	}
 	return exp, nil
-}
-
-// SaveCheckpoint stores the full deployment as the state for the operation's target version.
-func (s *Store) SaveCheckpoint(ctx context.Context, u *Update, deployment []byte) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO checkpoints(stack_id, version, deployment) VALUES($1,$2,$3)
-		ON CONFLICT(stack_id, version) DO UPDATE SET deployment=excluded.deployment`, u.StackID, u.Version, deployment)
-	return err
 }
 
 // SaveEvents stores engine events. Events already stored (same sequence number, e.g. a retried
@@ -628,6 +708,7 @@ func (s *Store) SetResourceChanges(ctx context.Context, updateID string, changes
 // CompleteUpdate finishes an operation: records its status, releases the stack's lease and, for
 // non-preview operations, advances the stack version (failed operations still change state).
 func (s *Store) CompleteUpdate(ctx context.Context, u *Update, status string, resourceCount int) error {
+	var garbage []string
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -641,11 +722,7 @@ func (s *Store) CompleteUpdate(ctx context.Context, u *Update, status string, re
 		return err
 	}
 	if u.Kind != "preview" {
-		// Make sure the new version has a checkpoint even if the operation never wrote one.
-		if _, err := tx.ExecContext(ctx, `INSERT INTO checkpoints(stack_id, version, deployment)
-			SELECT stack_id, $1, deployment FROM checkpoints WHERE stack_id=$2 AND version<$1
-			ORDER BY version DESC LIMIT 1
-			ON CONFLICT DO NOTHING`, u.Version, u.StackID); err != nil {
+		if garbage, err = s.finalize(ctx, tx, u.ID, u.StackID, u.Version); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE stacks SET version=GREATEST(version, $1) WHERE id=$2`,
@@ -657,7 +734,11 @@ func (s *Store) CompleteUpdate(ctx context.Context, u *Update, status string, re
 		u.StackID, u.ID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.gc(ctx, garbage)
+	return nil
 }
 
 // ImportDeployment writes a new stack version from an imported deployment and records it as a
@@ -687,14 +768,21 @@ func (s *Store) ImportDeployment(ctx context.Context, stackID string, deployment
 		id, stackID, "import", "succeeded", v, now, now, now, resourceCount); err != nil {
 		return "", err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO checkpoints(stack_id, version, deployment) VALUES($1,$2,$3)
-		ON CONFLICT(stack_id, version) DO UPDATE SET deployment=excluded.deployment`, stackID, v, deployment); err != nil {
+	if err := s.putCheckpoint(ctx, tx, stackID, v, deployment); err != nil {
 		return "", err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE stacks SET version=$1 WHERE id=$2`, v, stackID); err != nil {
 		return "", err
 	}
-	return id, tx.Commit()
+	garbage, err := s.prune(ctx, tx, stackID)
+	if err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	s.gc(ctx, garbage)
+	return id, nil
 }
 
 // CancelUpdate marks a running operation cancelled and frees the lease.

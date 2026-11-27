@@ -22,10 +22,11 @@ using your own AWS credentials.
 
 ## Run
 
-stewrd stores everything in Postgres (ADR 0004). For local development, Docker Compose runs one:
+stewrd keeps metadata in Postgres and checkpoint contents in Google Cloud Storage (ADR 0004). For
+local development, Docker Compose runs Postgres and a GCS stand-in:
 
 ```sh
-make dev     # start Postgres in Docker (host port 55432; override with STEWRD_PG_PORT)
+make dev     # start Postgres (port 55432) and the GCS stand-in (54443); override with STEWRD_PG_PORT / STEWRD_GCS_PORT
 make run     # build and run stewrd against it on :8080, with the token local-test-token
 ```
 
@@ -39,7 +40,10 @@ STEWRD_USER=alice STEWRD_ORGS=acme ./bin/stewrd serve -addr :8080
 ```
 
 Schema migrations run automatically at startup. Several stewrd servers can share one database;
-locking is enforced in Postgres.
+locking is enforced in Postgres. Checkpoints the CLI sends during an operation are buffered in
+Postgres, and each version's final state is written to the checkpoint store once, as an immutable
+object. On GCP, stewrd authenticates to GCS with Application Default Credentials (Workload Identity
+on GKE); it needs `roles/storage.objectAdmin` on the bucket.
 
 Then, on a client:
 
@@ -58,7 +62,9 @@ Tokens are stored as SHA-256 hashes.
 |---|---|---|
 | `STEWRD_ADDR` / `-addr` (or `PORT`) | `:8080` | listen address |
 | `STEWRD_DATABASE_URL` / `-database` | — (required) | Postgres connection URL |
-| `STEWRD_DATA_DIR` / `-data` | `./data` | where the generated `master.key` file lives |
+| `STEWRD_CHECKPOINT_STORE` / `-checkpoints` | `<data>/checkpoints` | where checkpoint contents go: `gs://bucket/prefix/` (production) or `file:///path` (one server only) |
+| `STEWRD_KEEP_VERSIONS` / `-keep-versions` | `0` (all) | keep checkpoints for this many newest versions per stack |
+| `STEWRD_DATA_DIR` / `-data` | `./data` | where the generated `master.key` file (and the default local checkpoint store) lives |
 | `STEWRD_MASTER_KEY` | (generated file) | base64 32-byte master key; takes precedence over `master.key` |
 | `STEWRD_USER` / `-user` | `admin` | login for the bootstrap token |
 | `STEWRD_BOOTSTRAP_TOKEN` | — | seed a known token instead of generating one (handy for CI) |
@@ -141,7 +147,6 @@ It was last run green against pulumi CLI v3.274.1.
   config (`PUT …/config`), webhooks, and the registry.
 - Journaling and delta checkpoints are not supported. Batch encrypt isn't advertised either, but
   both batch endpoints are implemented, and the CLI calls `batch-decrypt` regardless.
-- Checkpoints are stored in Postgres; moving them to object storage is planned.
 - No TLS: put it behind a reverse proxy.
 - The API is private and unversioned on Pulumi's side, and new CLI versions may call new routes.
   Pin the CLI version and re-run `scripts/e2e.sh` when upgrading.

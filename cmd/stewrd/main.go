@@ -13,10 +13,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"stewrd/internal/blob"
 	"stewrd/internal/console"
 	"stewrd/internal/keys"
 	"stewrd/internal/server"
@@ -52,19 +55,51 @@ func run(args []string) error {
 	}
 }
 
-// openStore connects to Postgres. The URL comes from -database / STEWRD_DATABASE_URL.
-func openStore(dsn string) (*store.Store, error) {
-	if dsn == "" {
+type storeConfig struct {
+	dsn          string // Postgres URL
+	checkpoints  string // blob store URL; empty means a directory under dataDir
+	dataDir      string
+	keepVersions int
+}
+
+func (c *storeConfig) flags(fs *flag.FlagSet) {
+	fs.StringVar(&c.dsn, "database", env("STEWRD_DATABASE_URL", ""), "Postgres connection URL")
+	fs.StringVar(&c.checkpoints, "checkpoints", env("STEWRD_CHECKPOINT_STORE", ""),
+		"where checkpoint contents are stored: gs://bucket/prefix/ or file:///path (default: <data>/checkpoints)")
+	fs.StringVar(&c.dataDir, "data", env("STEWRD_DATA_DIR", "./data"), "data directory (master key file, local checkpoints)")
+	keep, _ := strconv.Atoi(env("STEWRD_KEEP_VERSIONS", "0"))
+	fs.IntVar(&c.keepVersions, "keep-versions", keep, "keep checkpoints for this many newest versions per stack (0 = all)")
+}
+
+// openStore connects to Postgres and the checkpoint blob store.
+func openStore(c storeConfig, log *slog.Logger) (*store.Store, error) {
+	if c.dsn == "" {
 		return nil, errors.New("no database configured: set STEWRD_DATABASE_URL (or -database) to a Postgres URL")
 	}
-	return store.Open(context.Background(), dsn)
+	blobURL := c.checkpoints
+	if blobURL == "" {
+		abs, err := filepath.Abs(filepath.Join(c.dataDir, "checkpoints"))
+		if err != nil {
+			return nil, err
+		}
+		blobURL = "file://" + abs
+		log.Warn("storing checkpoints in a local directory; only one stewrd server can use it. "+
+			"Set STEWRD_CHECKPOINT_STORE=gs://bucket/prefix/ for production.", "dir", abs)
+	}
+	ctx := context.Background()
+	blobs, err := blob.Open(ctx, blobURL)
+	if err != nil {
+		return nil, err
+	}
+	return store.Open(ctx, c.dsn, store.Options{Blobs: blobs, KeepVersions: c.keepVersions, Log: log})
 }
 
 func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := fs.String("addr", env("STEWRD_ADDR", ":"+env("PORT", "8080")), "listen address")
-	dataDir := fs.String("data", env("STEWRD_DATA_DIR", "./data"), "data directory (master key file)")
-	dbURL := fs.String("database", env("STEWRD_DATABASE_URL", ""), "Postgres connection URL")
+	var sc storeConfig
+	sc.flags(fs)
+	dataDir := &sc.dataDir
 	user := fs.String("user", env("STEWRD_USER", "admin"), "login for the bootstrap token")
 	orgs := fs.String("orgs", env("STEWRD_ORGS", ""), "comma-separated orgs every user belongs to")
 	defaultOrg := fs.String("default-org", env("STEWRD_DEFAULT_ORG", ""), "default org (defaults to user login)")
@@ -73,7 +108,7 @@ func serve(args []string) error {
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	st, err := openStore(*dbURL)
+	st, err := openStore(sc, log)
 	if err != nil {
 		return err
 	}
@@ -144,12 +179,13 @@ func token(args []string) error {
 		return errors.New("usage: stewrd token create [-user U] [-name N]")
 	}
 	fs := flag.NewFlagSet("token create", flag.ExitOnError)
-	dbURL := fs.String("database", env("STEWRD_DATABASE_URL", ""), "Postgres connection URL")
+	var sc storeConfig
+	sc.flags(fs)
 	user := fs.String("user", env("STEWRD_USER", "admin"), "user login the token belongs to")
 	name := fs.String("name", "cli", "token name")
 	_ = fs.Parse(args[1:])
 
-	st, err := openStore(*dbURL)
+	st, err := openStore(sc, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	if err != nil {
 		return err
 	}
