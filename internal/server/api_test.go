@@ -33,6 +33,7 @@ type env struct {
 	blobs  blob.Store
 	opts   envOpts
 	srvs   []*httptest.Server
+	apps   []*server.Server
 }
 
 type envOpts struct {
@@ -82,6 +83,7 @@ func (e *env) addServer(o envOpts) *httptest.Server {
 	hs := httptest.NewServer(srv.Handler(nil))
 	e.t.Cleanup(hs.Close)
 	e.srvs = append(e.srvs, hs)
+	e.apps = append(e.apps, srv)
 	return hs
 }
 
@@ -339,5 +341,66 @@ func TestOnlyTheConfiguredNumberOfVersionsIsKept(t *testing.T) {
 	}
 	if objs := e.objects(); len(objs) != 2 {
 		t.Fatalf("objects: %v, want 2", objs)
+	}
+}
+
+func TestAnUpdateCanMoveBetweenServersMidway(t *testing.T) {
+	e := newEnv(t)
+	e.addServer(envOpts{})
+	stack := e.createStack("dev")
+
+	id := e.createUpdate(0, stack)
+	var started apitype.StartUpdateResponse
+	if code := e.call(1, "POST", stack+"/update/"+id, tok(testToken), apitype.StartUpdateRequest{}, &started); code != 200 {
+		t.Fatalf("start on server 1: %d", code)
+	}
+	lease := "update-token " + started.Token
+	dep := json.RawMessage(`{"resources":[{"urn":"urn:pulumi:dev::web::pulumi:pulumi:Stack::web-dev","custom":false,"type":"pulumi:pulumi:Stack","outputs":{"marker":"spanned"}}]}`)
+	if code := e.call(0, "PATCH", stack+"/update/"+id+"/checkpoint", lease,
+		apitype.PatchUpdateCheckpointRequest{Version: 3, Deployment: dep}, nil); code >= 300 {
+		t.Fatalf("checkpoint on server 0: %d", code)
+	}
+	var renewed apitype.RenewUpdateLeaseResponse
+	if code := e.call(1, "POST", stack+"/update/"+id+"/renew_lease", lease,
+		apitype.RenewUpdateLeaseRequest{Duration: 60}, &renewed); code != 200 {
+		t.Fatalf("renew on server 1: %d", code)
+	}
+	if code := e.call(0, "POST", stack+"/update/"+id+"/complete", lease,
+		apitype.CompleteUpdateRequest{Status: apitype.StatusSucceeded}, nil); code >= 300 {
+		t.Fatalf("complete on server 0: %d", code)
+	}
+	var ud apitype.UntypedDeployment
+	if code := e.call(1, "GET", stack+"/export", tok(testToken), nil, &ud); code != 200 || !strings.Contains(string(ud.Deployment), "spanned") {
+		t.Fatalf("export on server 1 (%d): %s", code, ud.Deployment)
+	}
+}
+
+func TestSecretsWorkOnEveryServer(t *testing.T) {
+	e := newEnv(t)
+	e.addServer(envOpts{})
+	stack := e.createStack("dev")
+	var enc apitype.EncryptValueResponse
+	if code := e.call(0, "POST", stack+"/encrypt", tok(testToken), apitype.EncryptValueRequest{Plaintext: []byte("hunter2")}, &enc); code != 200 {
+		t.Fatalf("encrypt: %d", code)
+	}
+	var dec apitype.DecryptValueResponse
+	if code := e.call(1, "POST", stack+"/decrypt", tok(testToken), apitype.DecryptValueRequest{Ciphertext: enc.Ciphertext}, &dec); code != 200 || string(dec.Plaintext) != "hunter2" {
+		t.Fatalf("decrypt on the other server (%d): %q", code, dec.Plaintext)
+	}
+}
+
+func TestHealthAndReadiness(t *testing.T) {
+	e := newEnv(t)
+	for _, p := range []string{"/healthz", "/readyz"} {
+		if code := e.call(0, "GET", p, "", nil, nil); code != 200 {
+			t.Fatalf("%s: %d", p, code)
+		}
+	}
+	e.apps[0].Drain()
+	if code := e.call(0, "GET", "/readyz", "", nil, nil); code != 503 {
+		t.Fatalf("readyz while draining: got %d, want 503", code)
+	}
+	if code := e.call(0, "GET", "/healthz", "", nil, nil); code != 200 {
+		t.Fatalf("healthz while draining: got %d, want 200", code)
 	}
 }

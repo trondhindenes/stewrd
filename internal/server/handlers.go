@@ -1,7 +1,9 @@
 package server
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -187,9 +189,6 @@ func (s *Server) deleteStack(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, err)
 		return
 	}
-	s.dekMu.Lock()
-	delete(s.dekCache, st.ID)
-	s.dekMu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -404,19 +403,29 @@ func (s *Server) updateByVersion(w http.ResponseWriter, r *http.Request) {
 
 // ---- secrets ----
 
+// cipherFor returns the stack's unwrapped data key, cached per server. The cache key includes a
+// hash of the wrapped key, so when a key is rotated (by any server) the old entry is simply never
+// used again; no cross-server invalidation is needed.
 func (s *Server) cipherFor(st *store.Stack) (*keys.StackCipher, error) {
+	sum := sha256.Sum256(st.DEK)
+	key := st.ID + ":" + hex.EncodeToString(sum[:8])
 	s.dekMu.Lock()
 	defer s.dekMu.Unlock()
-	if c, ok := s.dekCache[st.ID]; ok {
+	if c, ok := s.dekCache[key]; ok {
 		return c, nil
 	}
 	c, err := s.keys.DEK(st.ID, st.DEK)
 	if err != nil {
 		return nil, err
 	}
-	s.dekCache[st.ID] = c
+	if len(s.dekCache) >= maxCachedKeys {
+		clear(s.dekCache) // crude but bounded; unwrapping again is cheap enough
+	}
+	s.dekCache[key] = c
 	return c, nil
 }
+
+const maxCachedKeys = 10000
 
 func (s *Server) encrypt(w http.ResponseWriter, r *http.Request) {
 	var req apitype.EncryptValueRequest

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pulumi/pulumi/sdk/v3/go/common/apitype"
@@ -41,6 +42,8 @@ type Server struct {
 
 	dekMu    sync.Mutex
 	dekCache map[string]*keys.StackCipher
+
+	draining atomic.Bool
 }
 
 func New(cfg Config, st *store.Store, kr *keys.Keyring, log *slog.Logger) *Server {
@@ -61,13 +64,46 @@ const updatePath = stackPath + "/{kind}/{updateID}"
 // conflict with API patterns.
 func (s *Server) Handler(console http.Handler) http.Handler {
 	api := s.apiHandler()
+	probes := s.probes()
 	return s.logRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
+			probes.ServeHTTP(w, r)
+			return
+		}
 		if console == nil || strings.HasPrefix(r.URL.Path, "/api/") {
 			api.ServeHTTP(w, r)
 			return
 		}
 		console.ServeHTTP(w, r)
 	}))
+}
+
+// Drain makes /readyz fail, so the load balancer stops sending new requests before shutdown.
+func (s *Server) Drain() { s.draining.Store(true) }
+
+// probes serves Kubernetes-style health checks. /healthz: the process is up. /readyz: it can
+// reach Postgres and isn't draining.
+func (s *Server) probes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		if s.draining.Load() {
+			http.Error(w, "draining", http.StatusServiceUnavailable)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := s.store.Ping(ctx); err != nil {
+			s.log.Warn("readiness: database unreachable", "err", err)
+			http.Error(w, "database unreachable", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	return mux
 }
 
 func (s *Server) apiHandler() http.Handler {

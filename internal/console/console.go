@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pulumi/pulumi/sdk/v3/go/common/apitype"
@@ -40,10 +41,28 @@ type Console struct {
 	orgsFor func(login string) []string
 	log     *slog.Logger
 	pages   map[string]*template.Template
+	opts    Options
+
+	shutdownOnce sync.Once
+	shutdown     chan struct{}
 }
 
-func New(st *store.Store, orgsFor func(string) []string, log *slog.Logger) (*Console, error) {
-	c := &Console{store: st, orgsFor: orgsFor, log: log, pages: map[string]*template.Template{}}
+// Options tunes the console. The zero value is a sensible default.
+type Options struct {
+	// LiveFallbackPoll is how often a live view re-checks the database even without a
+	// notification (to notice expired leases, or a missed notification). Default 5s.
+	LiveFallbackPoll time.Duration
+}
+
+func New(st *store.Store, orgsFor func(string) []string, log *slog.Logger, opts ...Options) (*Console, error) {
+	c := &Console{store: st, orgsFor: orgsFor, log: log, pages: map[string]*template.Template{},
+		shutdown: make(chan struct{})}
+	if len(opts) > 0 {
+		c.opts = opts[0]
+	}
+	if c.opts.LiveFallbackPoll <= 0 {
+		c.opts.LiveFallbackPoll = 5 * time.Second
+	}
 	for _, page := range []string{"login", "stacks", "overview", "resources", "updates", "update"} {
 		t, err := template.New("layout.html").Funcs(funcs).ParseFS(templateFS,
 			"templates/layout.html", "templates/partials.html", "templates/"+page+".html")
@@ -53,6 +72,12 @@ func New(st *store.Store, orgsFor func(string) []string, log *slog.Logger) (*Con
 		c.pages[page] = t
 	}
 	return c, nil
+}
+
+// Shutdown ends every open live stream, so browsers reconnect (to another server) while the HTTP
+// server waits for ordinary requests to finish. Register it with http.Server.RegisterOnShutdown.
+func (c *Console) Shutdown() {
+	c.shutdownOnce.Do(func() { close(c.shutdown) })
 }
 
 func (c *Console) Handler() http.Handler {

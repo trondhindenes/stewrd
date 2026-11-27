@@ -31,13 +31,45 @@ const checkpoint = `{"version":3,"deployment":{"manifest":{"time":"2026-01-01T00
  ]}}`
 
 func setup(t *testing.T) (*httptest.Server, *store.Store) {
+	f := setupFixture(t, Options{})
+	return f.srv, f.st
+}
+
+type fixture struct {
+	srv     *httptest.Server
+	st      *store.Store
+	console *Console
+	dsn     string
+	blobs   blob.Store
+}
+
+// another starts a second app server (store + console) on the same database.
+func (f *fixture) another(t *testing.T, opts Options) *fixture {
+	t.Helper()
+	st, err := store.Open(context.Background(), f.dsn, store.Options{Blobs: f.blobs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	c, err := New(st, func(login string) []string { return []string{login, "acme"} },
+		slog.New(slog.NewTextHandler(io.Discard, nil)), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(c.Handler())
+	t.Cleanup(srv.Close)
+	return &fixture{srv: srv, st: st, console: c, dsn: f.dsn, blobs: f.blobs}
+}
+
+func setupFixture(t *testing.T, opts Options) *fixture {
 	t.Helper()
 	ctx := context.Background()
 	blobs, err := blob.Open(context.Background(), "file://"+t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := store.Open(context.Background(), testdb.New(t), store.Options{Blobs: blobs})
+	dsn := testdb.New(t)
+	st, err := store.Open(context.Background(), dsn, store.Options{Blobs: blobs})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,13 +106,13 @@ func setup(t *testing.T) (*httptest.Server, *store.Store) {
 	}
 
 	orgs := func(login string) []string { return []string{login, "acme"} }
-	c, err := New(st, orgs, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	c, err := New(st, orgs, slog.New(slog.NewTextHandler(io.Discard, nil)), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(c.Handler())
 	t.Cleanup(srv.Close)
-	return srv, st
+	return &fixture{srv: srv, st: st, console: c, dsn: dsn, blobs: blobs}
 }
 
 func client(t *testing.T) *http.Client {
@@ -318,5 +350,86 @@ func TestRetentionKeepsRecentEvents(t *testing.T) {
 	}
 	if _, body := get(t, c, srv.URL+"/acme/web/dev/previews/prev-1"); !strings.Contains(body, "would be updated") {
 		t.Fatal("recent preview events were deleted")
+	}
+}
+
+// startRunningUpdate creates and starts an update on acme/web/dev and returns it with its version.
+func startRunningUpdate(t *testing.T, st *store.Store, id string) (*store.Update, int) {
+	t.Helper()
+	ctx := context.Background()
+	dev, _ := st.GetStack(ctx, "acme", "web", "dev")
+	u := &store.Update{ID: id, StackID: dev.ID, Kind: "update", Status: "not started", Program: []byte("{}")}
+	if err := st.CreateUpdate(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	v, _, _, err := st.StartUpdate(ctx, dev.ID, u.ID, nil, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u, v
+}
+
+// openStream signs in on srv and opens the live stream for update version v.
+func openStream(t *testing.T, srv *httptest.Server, v int) (lines <-chan string, done <-chan struct{}) {
+	t.Helper()
+	c := client(t)
+	resp, err := c.PostForm(srv.URL+"/login", url.Values{"token": {"tok-alice"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	resp, err = c.Get(fmt.Sprintf("%s/acme/web/dev/updates/%d/live", srv.URL, v))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	ch := make(chan string, 64)
+	fin := make(chan struct{})
+	go func() {
+		defer close(fin)
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			ch <- sc.Text()
+		}
+	}()
+	return ch, fin
+}
+
+func TestLiveStreamFollowsEventsWrittenThroughAnotherServer(t *testing.T) {
+	a := setupFixture(t, Options{})
+	// Server B only polls as a rare fallback, so prompt delivery must come from notifications.
+	b := a.another(t, Options{LiveFallbackPoll: time.Minute})
+	u, v := startRunningUpdate(t, a.st, "upd-x")
+	lines, _ := openStream(t, b.srv, v)
+
+	time.Sleep(300 * time.Millisecond) // let the stream settle on an empty update
+	ev := json.RawMessage(`{"sequence":1,"timestamp":100,"resourcePreEvent":{"metadata":{"op":"create",
+		"urn":"urn:pulumi:dev::web::random:index/randomPet:RandomPet::fromA","type":"random:index/randomPet:RandomPet"}}}`)
+	if err := a.st.SaveEvents(context.Background(), u.ID, []json.RawMessage{ev}, []int{1}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case l := <-lines:
+			if strings.Contains(l, "fromA") {
+				return
+			}
+		case <-deadline:
+			t.Fatal("event written through server A didn't reach server B's live stream within 3s")
+		}
+	}
+}
+
+func TestShutdownEndsOpenLiveStreams(t *testing.T) {
+	f := setupFixture(t, Options{})
+	_, v := startRunningUpdate(t, f.st, "upd-y")
+	_, done := openStream(t, f.srv, v)
+	time.Sleep(200 * time.Millisecond)
+	f.console.Shutdown()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("live stream still open 3s after shutdown")
 	}
 }

@@ -35,6 +35,8 @@ type Store struct {
 	blobs        blob.Store
 	keepVersions int
 	log          *slog.Logger
+	dsn          string
+	hub          hub
 }
 
 // Options configures a Store.
@@ -75,7 +77,7 @@ func Open(ctx context.Context, dsn string, opts Options) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("connecting to Postgres: %w", err)
 	}
-	s := &Store{db: db, blobs: opts.Blobs, keepVersions: opts.KeepVersions, log: opts.Log}
+	s := &Store{db: db, blobs: opts.Blobs, keepVersions: opts.KeepVersions, log: opts.Log, dsn: dsn}
 	if err := s.migrate(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrating schema: %w", err)
@@ -87,7 +89,20 @@ func Open(ctx context.Context, dsn string, opts Options) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	s.hub.mu.Lock()
+	if s.hub.stop != nil {
+		s.hub.stop()
+	}
+	s.hub.mu.Unlock()
+	return s.db.Close()
+}
+
+// notify tells every app server that an operation changed (delivered when tx commits).
+func notify(ctx context.Context, tx *sql.Tx, updateID string) error {
+	_, err := tx.ExecContext(ctx, notifySQL, updateID)
+	return err
+}
 
 // Ping checks that the database is reachable (used by readiness checks).
 func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
@@ -634,6 +649,9 @@ func (s *Store) StartUpdate(ctx context.Context, stackID, updateID string, tags 
 	if err != nil {
 		return 0, "", 0, err
 	}
+	if err := notify(ctx, tx, updateID); err != nil {
+		return 0, "", 0, err
+	}
 	return version, token, expires, tx.Commit()
 }
 
@@ -647,8 +665,14 @@ func (s *Store) abandon(ctx context.Context, tx *sql.Tx, st *Stack, now int64) (
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	if err != nil || kind == "preview" {
+	if err != nil {
 		return nil, err
+	}
+	if err := notify(ctx, tx, st.ActiveUpdate); err != nil {
+		return nil, err
+	}
+	if kind == "preview" {
+		return nil, nil
 	}
 	garbage, err := s.finalize(ctx, tx, st.ActiveUpdate, st.ID, version)
 	if err != nil {
@@ -704,6 +728,9 @@ func (s *Store) SaveEvents(ctx context.Context, updateID string, events []json.R
 	if _, err := tx.ExecContext(ctx, `UPDATE updates SET event_pos=$1 WHERE id=$2`, pos, updateID); err != nil {
 		return err
 	}
+	if err := notify(ctx, tx, updateID); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -739,6 +766,9 @@ func (s *Store) CompleteUpdate(ctx context.Context, u *Update, status string, re
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE stacks SET active_update='' WHERE id=$1 AND active_update=$2`,
 		u.StackID, u.ID); err != nil {
+		return err
+	}
+	if err := notify(ctx, tx, u.ID); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {

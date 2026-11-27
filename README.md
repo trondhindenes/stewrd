@@ -45,6 +45,13 @@ Postgres, and each version's final state is written to the checkpoint store once
 object. On GCP, stewrd authenticates to GCS with Application Default Credentials (Workload Identity
 on GKE); it needs `roles/storage.objectAdmin` on the bucket.
 
+Running several servers: they're stateless apart from small per-server caches, so any request can
+go to any server, even within one operation. The console's live view is woken by Postgres
+`LISTEN/NOTIFY`, so it follows an update whichever server the CLI talks to. For Kubernetes probes,
+`/healthz` reports the process is up and `/readyz` that it can reach Postgres and isn't shutting
+down. On SIGTERM a server fails `/readyz` for `STEWRD_DRAIN_DELAY`, then ends open live streams
+(browsers reconnect to another server) and lets in-flight requests finish.
+
 Engine events (the step-by-step timelines) are the fastest-growing data. They're partitioned by
 month, and an hourly job deletes them after the retention period (one server at a time). History,
 change counts and resource counts are kept; the console says when a timeline has expired.
@@ -68,6 +75,7 @@ Tokens are stored as SHA-256 hashes.
 | `STEWRD_DATABASE_URL` / `-database` | — (required) | Postgres connection URL |
 | `STEWRD_CHECKPOINT_STORE` / `-checkpoints` | `<data>/checkpoints` | where checkpoint contents go: `gs://bucket/prefix/` (production) or `file:///path` (one server only) |
 | `STEWRD_KEEP_VERSIONS` / `-keep-versions` | `0` (all) | keep checkpoints for this many newest versions per stack |
+| `STEWRD_DRAIN_DELAY` / `-drain-delay` | `5s` | on SIGTERM, how long `/readyz` fails before the server stops accepting connections |
 | `STEWRD_PREVIEW_EVENT_RETENTION` / `-preview-event-retention` | `30d` | how long previews' step-by-step timelines are kept (`0` = forever) |
 | `STEWRD_UPDATE_EVENT_RETENTION` / `-update-event-retention` | `0` (forever) | the same for updates, refreshes, destroys and imports |
 | `STEWRD_DATA_DIR` / `-data` | `./data` | where the generated `master.key` file (and the default local checkpoint store) lives |

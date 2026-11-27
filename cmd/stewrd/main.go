@@ -104,6 +104,8 @@ func serve(args []string) error {
 	orgs := fs.String("orgs", env("STEWRD_ORGS", ""), "comma-separated orgs every user belongs to")
 	defaultOrg := fs.String("default-org", env("STEWRD_DEFAULT_ORG", ""), "default org (defaults to user login)")
 	noConsole := fs.Bool("no-console", os.Getenv("STEWRD_NO_CONSOLE") != "", "disable the web console")
+	drainDelay := fs.Duration("drain-delay", envDuration("STEWRD_DRAIN_DELAY", 5*time.Second),
+		"on shutdown, how long /readyz fails before the server stops accepting connections")
 	previewRetention := fs.String("preview-event-retention", env("STEWRD_PREVIEW_EVENT_RETENTION", "30d"),
 		"how long previews' step-by-step events are kept (e.g. 30d, 72h; 0 = forever)")
 	updateRetention := fs.String("update-event-retention", env("STEWRD_UPDATE_EVENT_RETENTION", "0"),
@@ -158,8 +160,9 @@ func serve(args []string) error {
 
 	srv := server.New(server.Config{Orgs: orgList, DefaultOrg: *defaultOrg}, st, kr, log)
 	var consoleHandler http.Handler
+	var con *console.Console
 	if !*noConsole {
-		con, err := console.New(st, srv.OrgsFor, log)
+		con, err = console.New(st, srv.OrgsFor, log)
 		if err != nil {
 			return err
 		}
@@ -167,6 +170,9 @@ func serve(args []string) error {
 	}
 
 	hs := &http.Server{Addr: *addr, Handler: srv.Handler(consoleHandler), ReadHeaderTimeout: 10 * time.Second}
+	if con != nil {
+		hs.RegisterOnShutdown(con.Shutdown) // end live streams so browsers reconnect elsewhere
+	}
 	errCh := make(chan error, 1)
 	go func() { errCh <- hs.ListenAndServe() }()
 	log.Info("listening", "addr", *addr, "data", *dataDir)
@@ -179,8 +185,13 @@ func serve(args []string) error {
 			return err
 		}
 	case <-sig:
+		// Fail readiness first and give the load balancer time to notice, then stop accepting
+		// connections and let in-flight requests finish.
+		srv.Drain()
+		log.Info("draining", "delay", *drainDelay)
+		time.Sleep(*drainDelay)
 		log.Info("shutting down")
-		sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		return hs.Shutdown(sctx)
 	}
@@ -237,4 +248,13 @@ func maintain(st *store.Store, r store.Retention, log *slog.Logger) {
 		cancel()
 		time.Sleep(time.Hour)
 	}
+}
+
+func envDuration(key string, def time.Duration) time.Duration {
+	if v := os.Getenv(key); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			return d
+		}
+	}
+	return def
 }
