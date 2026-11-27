@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -73,11 +74,13 @@ func run(args []string) error {
 		return keysCmd(args)
 	case "users":
 		return usersCmd(args)
+	case "check":
+		return checkCmd(args)
 	case "version":
 		fmt.Println(version)
 		return nil
 	default:
-		return fmt.Errorf("unknown command %q (want serve | token create | users set | keys rewrap)", cmd)
+		return fmt.Errorf("unknown command %q (want serve | token create | users set | keys | check | version)", cmd)
 	}
 }
 
@@ -609,4 +612,50 @@ func ssoFromEnv() *console.SSOConfig {
 		AdminGroup:   os.Getenv("STEWRD_OIDC_ADMIN_GROUP"),
 		KeepTeams:    os.Getenv("STEWRD_OIDC_KEEP_TEAMS") == "true",
 	}
+}
+
+// checkCmd compares checkpoint metadata in Postgres with the objects in the checkpoint store, e.g.
+// after a restore. It fails when versions point at missing or corrupt objects.
+func checkCmd(args []string) error {
+	fs := flag.NewFlagSet("check", flag.ExitOnError)
+	var sc storeConfig
+	sc.flags(fs)
+	verify := fs.Bool("verify", false, "also read every object and compare its SHA-256 (slow)")
+	asJSON := fs.Bool("json", false, "print the report as JSON")
+	_ = fs.Parse(args)
+	st, err := openStore(sc, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	rep, err := st.Check(context.Background(), store.CheckOptions{Verify: *verify})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(rep); err != nil {
+			return err
+		}
+	} else {
+		fmt.Printf("checked %d checkpoint versions\n", rep.Checked)
+		for _, m := range rep.Missing {
+			fmt.Printf("MISSING  %s version %d: object %s doesn't exist\n", m.Stack, m.Version, m.Key)
+		}
+		for _, c := range rep.Corrupt {
+			fmt.Printf("CORRUPT  %s version %d: object %s doesn't match its recorded hash\n", c.Stack, c.Version, c.Key)
+		}
+		for _, o := range rep.Orphaned {
+			fmt.Printf("orphaned %s (no version refers to it; safe to delete once no operation is running)\n", o)
+		}
+		if !rep.Problems() {
+			fmt.Println("ok: every version's checkpoint is present")
+		}
+	}
+	if rep.Problems() {
+		return fmt.Errorf("%d missing and %d corrupt checkpoint objects; restore them from the checkpoint "+
+			"bucket's object versions (see docs/backup-restore.md)", len(rep.Missing), len(rep.Corrupt))
+	}
+	return nil
 }

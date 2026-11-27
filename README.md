@@ -147,6 +147,20 @@ run `make run` with `STEWRD_KEY_PROVIDER=gcpkms://projects/<p>/locations/europe-
 then follow `docs/local-testing.md`: `pulumi config set --secret` and `pulumi up` must work, and
 stewrd's log shows `key provider active=gcpkms:…`.
 
+## Backup and restore
+
+A restore needs three things from compatible points in time: Postgres, the checkpoint bucket and
+the key material. [docs/backup-restore.md](docs/backup-restore.md) covers:
+
+- point-in-time recovery with CloudNativePG;
+- object versioning for the checkpoint bucket;
+- how to protect each kind of key;
+- the restore procedure.
+
+After a restore, `stewrd check` (or `stewrd check -verify`, which also compares hashes) reports
+versions whose checkpoint object is missing or corrupt, and orphaned objects. Practise the whole
+thing locally with `PORT=8080 scripts/restore-drill.sh` (`make restore-drill`).
+
 ## People and access
 
 An installation has **one org** (`STEWRD_ORG`); there are no personal orgs (ADR 0001).

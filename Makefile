@@ -7,7 +7,7 @@ DATABASE_URL = postgres://stewrd:stewrd@127.0.0.1:$(STEWRD_PG_PORT)/stewrd?sslmo
 export STORAGE_EMULATOR_HOST = http://127.0.0.1:$(STEWRD_GCS_PORT)
 DEV_BUCKET = stewrd-dev
 
-.PHONY: dev down build test e2e cli-matrix run image
+.PHONY: dev down build test e2e cli-matrix restore-drill run image
 
 ## dev: start Postgres (and the other local dependencies) with Docker Compose
 dev:
@@ -29,6 +29,10 @@ test: dev
 ## e2e: drive a fresh server with the real pulumi CLI
 e2e: dev
 	scripts/e2e.sh
+
+## restore-drill: back up, restore into a fresh environment, and verify
+restore-drill: dev
+	scripts/restore-drill.sh
 
 ## cli-matrix: the e2e test against every supported pulumi CLI release
 cli-matrix: dev
