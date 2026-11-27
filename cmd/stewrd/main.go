@@ -86,7 +86,7 @@ func run(args []string) error {
 
 type storeConfig struct {
 	dsn          string // Postgres URL
-	checkpoints  string // blob store URL; empty means a directory under dataDir
+	checkpoints  string // blob store URL: gs:// or file:// (required)
 	dataDir      string
 	keepVersions int
 }
@@ -94,8 +94,8 @@ type storeConfig struct {
 func (c *storeConfig) flags(fs *flag.FlagSet) {
 	fs.StringVar(&c.dsn, "database", env("STEWRD_DATABASE_URL", ""), "Postgres connection URL")
 	fs.StringVar(&c.checkpoints, "checkpoints", env("STEWRD_CHECKPOINT_STORE", ""),
-		"where checkpoint contents are stored: gs://bucket/prefix/ or file:///path (default: <data>/checkpoints)")
-	fs.StringVar(&c.dataDir, "data", env("STEWRD_DATA_DIR", "./data"), "data directory (master key file, local checkpoints)")
+		"where checkpoint contents are stored (required): gs://bucket/prefix/ or file:///path (one server only)")
+	fs.StringVar(&c.dataDir, "data", env("STEWRD_DATA_DIR", "./data"), "data directory (local master key file, bootstrap token)")
 	keep, _ := strconv.Atoi(env("STEWRD_KEEP_VERSIONS", "0"))
 	fs.IntVar(&c.keepVersions, "keep-versions", keep, "keep checkpoints for this many newest versions per stack (0 = all)")
 }
@@ -105,18 +105,16 @@ func openStore(c storeConfig, log *slog.Logger) (*store.Store, error) {
 	if c.dsn == "" {
 		return nil, errors.New("no database configured: set STEWRD_DATABASE_URL (or -database) to a Postgres URL")
 	}
-	blobURL := c.checkpoints
-	if blobURL == "" {
-		abs, err := filepath.Abs(filepath.Join(c.dataDir, "checkpoints"))
-		if err != nil {
-			return nil, err
-		}
-		blobURL = "file://" + abs
-		log.Warn("storing checkpoints in a local directory; only one stewrd server can use it. "+
-			"Set STEWRD_CHECKPOINT_STORE=gs://bucket/prefix/ for production.", "dir", abs)
+	if c.checkpoints == "" {
+		return nil, errors.New("no checkpoint store configured: set STEWRD_CHECKPOINT_STORE (or -checkpoints) " +
+			"to gs://bucket/prefix/, or to file:///path for a single server")
+	}
+	if strings.HasPrefix(c.checkpoints, "file://") {
+		log.Warn("checkpoints are stored in a local directory; only one stewrd server can use it",
+			"store", c.checkpoints)
 	}
 	ctx := context.Background()
-	blobs, err := blob.Open(ctx, blobURL)
+	blobs, err := blob.Open(ctx, c.checkpoints)
 	if err != nil {
 		return nil, err
 	}
@@ -136,8 +134,8 @@ func serve(args []string) error {
 		"on shutdown, how long /readyz fails before the server stops accepting connections")
 	previewRetention := fs.String("preview-event-retention", env("STEWRD_PREVIEW_EVENT_RETENTION", "30d"),
 		"how long previews' step-by-step events are kept (e.g. 30d, 72h; 0 = forever)")
-	updateRetention := fs.String("update-event-retention", env("STEWRD_UPDATE_EVENT_RETENTION", "0"),
-		"how long other operations' step-by-step events are kept (0 = forever)")
+	operationRetention := fs.String("operation-event-retention", env("STEWRD_OPERATION_EVENT_RETENTION", "0"),
+		"how long the step-by-step events of every other operation are kept (0 = forever)")
 	auditRetention := fs.String("audit-retention", env("STEWRD_AUDIT_RETENTION", "0"),
 		"how long audit log entries are kept (e.g. 400d; 0 = forever)")
 	publicURL := fs.String("public-url", env("STEWRD_PUBLIC_URL", ""),
@@ -246,7 +244,7 @@ func serve(args []string) error {
 	if retention.Previews, err = parseDays(*previewRetention); err != nil {
 		return fmt.Errorf("preview event retention: %w", err)
 	}
-	if retention.Updates, err = parseDays(*updateRetention); err != nil {
+	if retention.Operations, err = parseDays(*operationRetention); err != nil {
 		return fmt.Errorf("update event retention: %w", err)
 	}
 	if retention.Audit, err = parseDays(*auditRetention); err != nil {

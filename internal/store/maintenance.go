@@ -12,8 +12,8 @@ import (
 // Operation history, change counts and resource counts are kept regardless; only the step-by-step
 // timeline is deleted.
 type Retention struct {
-	Previews time.Duration
-	Updates  time.Duration // every non-preview operation: update, refresh, destroy, import
+	Previews   time.Duration
+	Operations time.Duration // every operation except previews: update, refresh, destroy, import
 	// Audit is how long audit log entries are kept. Zero keeps them forever.
 	Audit time.Duration
 }
@@ -46,8 +46,8 @@ func (s *Store) Maintain(ctx context.Context, now time.Time, r Retention) error 
 			return err
 		}
 	}
-	if r.Updates > 0 {
-		if err := s.expireEvents(ctx, `kind <> 'preview'`, now.Add(-r.Updates)); err != nil {
+	if r.Operations > 0 {
+		if err := s.expireEvents(ctx, `kind <> 'preview'`, now.Add(-r.Operations)); err != nil {
 			return err
 		}
 	}
@@ -57,8 +57,8 @@ func (s *Store) Maintain(ctx context.Context, now time.Time, r Retention) error 
 		}
 	}
 	// A month older than both retention periods only holds expired events: drop it whole.
-	if r.Previews > 0 && r.Updates > 0 {
-		return s.dropPartitionsBefore(ctx, now.Add(-max(r.Previews, r.Updates)))
+	if r.Previews > 0 && r.Operations > 0 {
+		return s.dropPartitionsBefore(ctx, now.Add(-max(r.Previews, r.Operations)))
 	}
 	return nil
 }

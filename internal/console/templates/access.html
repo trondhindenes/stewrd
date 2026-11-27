@@ -4,7 +4,7 @@
 <section class="panel">
   <h2>Who can use this stack</h2>
   <p class="muted">Every member has <b>{{.DefaultAccess}}</b> access by default. Org admins have admin access to every stack.
-    Read lets people view the stack, read its outputs and secrets, and run previews; write also runs updates and renames the stack; admin also deletes it and manages access.
+    Read lets people view the stack, read its outputs and secrets, and run previews; write also runs updates and destroys, and renames the stack; admin also deletes it and manages access.
     Your access: <b>{{.Stack.Level}}</b>.</p>
   {{if .Grants}}
   <table class="grid">

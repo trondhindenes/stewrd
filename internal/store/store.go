@@ -887,9 +887,9 @@ func (s *Store) DeleteSession(ctx context.Context, id string) error {
 	return err
 }
 
-// CountRunningUpdates is how many operations (updates, previews, ...) are running across all
+// CountRunningOperations is how many operations (updates, previews, ...) are running across all
 // servers.
-func (s *Store) CountRunningUpdates(ctx context.Context) (int, error) {
+func (s *Store) CountRunningOperations(ctx context.Context) (int, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM updates WHERE status='running'`).Scan(&n)
 	return n, err

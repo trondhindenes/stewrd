@@ -315,7 +315,7 @@ func TestTimelinesSayWhenTheirEventsHaveExpired(t *testing.T) {
 
 	// A year later, with previews kept 30 days and updates 180 days.
 	later := time.Now().Add(365 * 24 * time.Hour)
-	if err := st.Maintain(ctx, later, store.Retention{Previews: 30 * 24 * time.Hour, Updates: 180 * 24 * time.Hour}); err != nil {
+	if err := st.Maintain(ctx, later, store.Retention{Previews: 30 * 24 * time.Hour, Operations: 180 * 24 * time.Hour}); err != nil {
 		t.Fatal(err)
 	}
 

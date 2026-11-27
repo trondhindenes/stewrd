@@ -24,8 +24,8 @@ directory. It sets `STEWRD_ADDR=:8080`, `STEWRD_METRICS_ADDR=:9090`, `STEWRD_DAT
 |---|---|---|
 | `STEWRD_ADDR` / `-addr` (or `PORT`) | `:8080` | listen address |
 | `STEWRD_DATABASE_URL` / `-database` | — (required) | Postgres connection URL |
-| `STEWRD_CHECKPOINT_STORE` / `-checkpoints` | `<data>/checkpoints` | where checkpoint contents go: `gs://bucket/prefix/` (production) or `file:///path` (one server only) |
-| `STEWRD_DATA_DIR` / `-data` | `./data` | the generated `master.key`, the `bootstrap-token` file, and the default local checkpoint store |
+| `STEWRD_CHECKPOINT_STORE` / `-checkpoints` | — (required) | where checkpoint contents go: `gs://bucket/prefix/`, or `file:///path` (an absolute path; only one server can use it) |
+| `STEWRD_DATA_DIR` / `-data` | `./data` | the generated `master.key` and the `bootstrap-token` file |
 | `STEWRD_ORG` / `-org` | `default` | the installation's org: the first part of every stack name (ADR 0001) |
 | `STEWRD_USER` / `-user` | `admin` | the first admin; gets the bootstrap token |
 | `STEWRD_BOOTSTRAP_TOKEN` | — | seed a known token for the first admin instead of generating one (handy for CI). A generated one is written to `<data>/bootstrap-token`, never to the log |
@@ -38,7 +38,7 @@ directory. It sets `STEWRD_ADDR=:8080`, `STEWRD_METRICS_ADDR=:9090`, `STEWRD_DAT
 | Env / flag | Default | Meaning |
 |---|---|---|
 | `STEWRD_PREVIEW_EVENT_RETENTION` / `-preview-event-retention` | `30d` | how long previews' step-by-step timelines are kept (`0` = forever) |
-| `STEWRD_UPDATE_EVENT_RETENTION` / `-update-event-retention` | `0` (forever) | the same for updates, refreshes, destroys and imports |
+| `STEWRD_OPERATION_EVENT_RETENTION` / `-operation-event-retention` | `0` (forever) | the same for every other operation: updates, refreshes, destroys and imports |
 | `STEWRD_AUDIT_RETENTION` / `-audit-retention` | `0` (forever) | how long audit log entries are kept, e.g. `400d` |
 
 ## Secrets and keys
@@ -101,7 +101,7 @@ Each server counts on its own, in memory. The pulumi CLI retries `429 Too Many R
 
 | Env / flag | Default | Meaning |
 |---|---|---|
-| `STEWRD_RATE_LIMIT_TOKEN` / `-rate-limit-token` | `100` | requests per second per access token or update lease (`0`: no limit) |
+| `STEWRD_RATE_LIMIT_TOKEN` / `-rate-limit-token` | `100` | requests per second per access token or operation's lease (`0`: no limit) |
 | `STEWRD_RATE_LIMIT_TOKEN_BURST` / `-rate-limit-token-burst` | `300` | burst for the per-token limit |
 | `STEWRD_RATE_LIMIT_IP` / `-rate-limit-ip` | `200` | requests per second per client IP, whatever the credentials (`0`: no limit) |
 | `STEWRD_RATE_LIMIT_IP_BURST` / `-rate-limit-ip-burst` | `400` | burst for the per-IP limit |
@@ -135,7 +135,7 @@ query parameters (`accessToken`, `code`, `state`, `nonce`, …) are never logged
 |---|---|---|
 | `stewrd_http_requests_total` | `route`, `method`, `code` | requests; `route` is the matched pattern, or `unmatched` |
 | `stewrd_http_request_duration_seconds` | `route`, `method` | latency histogram |
-| `stewrd_active_updates` | | operations running across all servers (from the database) |
+| `stewrd_active_operations` | | operations running across all servers (from the database) |
 | `stewrd_lease_expiries_total` | | operations abandoned because their lease expired |
 | `stewrd_checkpoint_bytes` | `kind` (`full`, `verbatim`, `delta`) | size of checkpoints the CLI sent |
 | `stewrd_key_service_calls_total` | `provider`, `op`, `result` | wrap/unwrap calls to key providers |

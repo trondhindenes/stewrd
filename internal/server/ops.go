@@ -32,7 +32,7 @@ import (
 // Limits are per-server rate limits (each replica counts on its own). For each rate, zero means
 // the default and a negative value turns the limit off.
 type Limits struct {
-	// TokenRate/TokenBurst: requests per second per access token or update lease. Default 100/s,
+	// TokenRate/TokenBurst: requests per second per access token or operation's lease. Default 100/s,
 	// burst 300: a large `pulumi up` sends dozens of checkpoint and event requests per second.
 	TokenRate  float64
 	TokenBurst int
@@ -321,11 +321,11 @@ func (s *Server) observe(next http.Handler) http.Handler {
 func (s *Server) MetricsHandler() http.Handler {
 	local := prometheus.NewRegistry()
 	local.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
-		Name: "stewrd_active_updates", Help: "Operations (updates, previews, refreshes, ...) running across all servers.",
+		Name: "stewrd_active_operations", Help: "Operations (updates, previews, refreshes, ...) running across all servers.",
 	}, func() float64 {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		n, err := s.store.CountRunningUpdates(ctx)
+		n, err := s.store.CountRunningOperations(ctx)
 		if err != nil {
 			return math.NaN()
 		}

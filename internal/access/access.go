@@ -110,10 +110,10 @@ const (
 	Encrypt                    // encrypt a value for the stack
 	Decrypt                    // decrypt the stack's secrets (ADR 0005: read is enough)
 	Preview                    // run a preview
-	ChangeStack                // update, refresh, destroy, import, cancel an operation
+	ChangeStack                // update, refresh, destroy, import, cancel an operation (write: destroying is day-to-day work)
 	EditTags                   // change the stack's tags
 	Rename                     // rename the stack
-	Delete                     // delete the stack
+	Delete                     // delete the stack and its history (admin)
 	ManageAccess               // change who has access to the stack
 	RotateKey                  // give the stack a new data key version
 )

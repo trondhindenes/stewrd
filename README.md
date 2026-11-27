@@ -35,10 +35,15 @@ Or run the binary against any Postgres yourself:
 ```sh
 go build -o bin/stewrd ./cmd/stewrd
 STEWRD_DATABASE_URL=postgres://user:pass@host:5432/stewrd \
+STEWRD_CHECKPOINT_STORE=gs://my-bucket/stewrd/ \
 STEWRD_USER=alice STEWRD_ORG=acme ./bin/stewrd serve -addr :8080
 # On first start, the first admin's access token is written to ./data/bootstrap-token (never to
 # the log). Store it somewhere safe and delete the file.
 ```
+
+The checkpoint store is required: a GCS bucket (`gs://bucket/prefix/`), or a local directory
+(`file:///var/lib/stewrd/checkpoints`) when only one server will ever run. There's no default, so
+a server can't quietly write checkpoints to a disk that another server can't see.
 
 Schema migrations run automatically at startup. Several stewrd servers can share one database;
 locking is enforced in Postgres. Checkpoints the CLI sends during an operation are buffered in
@@ -168,8 +173,9 @@ An installation has **one org** (`STEWRD_ORG`); there are no personal orgs (ADR 
 
 - **Roles:** members, and admins who manage people and teams and have admin access to every stack.
 - **Access levels on a stack:** read (view, read outputs and secrets, preview; ADR 0005), write
-  (also update, refresh, destroy, import, rename, edit tags) and admin (also delete, manage
-  access, rotate the data key).
+  (also update, refresh, destroy, import, rename, edit tags) and admin (also delete the stack and
+  its history, manage access, rotate the data key). Destroying is day-to-day work, so it needs
+  write; deleting the stack loses its history, so it needs admin.
 - **Default access level:** what every member has on stacks they haven't been given anything more
   specific for (`read` unless changed; `none` or `write` are possible).
 - **Teams:** get access levels on stacks; they never own them. Whoever creates a stack gets admin

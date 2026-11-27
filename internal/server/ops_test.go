@@ -113,7 +113,7 @@ func TestMetricsCountRequestsPerRoute(t *testing.T) {
 		`stewrd_http_request_duration_seconds_bucket{method="POST",route="POST /api/stacks/{org}/{project}"`,
 		`route="unmatched"`, // unknown paths don't create a label value each
 		`stewrd_checkpoint_bytes_count{kind="full"}`,
-		"stewrd_active_updates 1",
+		"stewrd_active_operations 1",
 		"stewrd_key_service_calls_total",
 	} {
 		if !strings.Contains(body, want) {

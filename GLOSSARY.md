@@ -85,7 +85,7 @@ What a user may do across the whole org: Member or Admin.
 _Avoid_: Permission, access level
 
 **Access level**:
-What a user or team may do with one stack: Read (view and preview), Write (also run updates and change config) or Admin (also destroy, delete and manage access).
+What a user or team may do with one stack: Read (view and preview), Write (also run every other operation, destroy included, change config and rename) or Admin (also delete the stack and manage access).
 _Avoid_: Permission, role
 
 **Default access level**:
