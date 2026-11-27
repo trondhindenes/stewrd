@@ -1,0 +1,32 @@
+{{define "content"}}
+{{template "settingstabs" .}}
+<section class="panel">
+  <h2>New team</h2>
+  <form method="post" action="/settings/teams" class="inline">
+    <input name="name" placeholder="team name" aria-label="Team name" required>
+    <button type="submit">Create</button>
+  </form>
+  <p class="muted">Teams are given access to stacks on each stack's Access tab. They never own stacks.</p>
+</section>
+{{range .Teams}}
+<section class="panel">
+  <h2>{{.Name}}
+    <form method="post" action="/settings/teams/{{.Name}}/delete" class="inline"><button type="submit" class="small secondary">Delete team</button></form>
+  </h2>
+  {{if .Members}}
+  <ul class="members">
+    {{range $m := .Members}}<li>{{$m}}
+      <form method="post" action="/settings/teams/{{$.Name}}/members/{{$m}}/remove" class="inline"><button type="submit" class="link">remove</button></form></li>{{end}}
+  </ul>
+  {{else}}<p class="muted">No members yet.</p>{{end}}
+  <form method="post" action="/settings/teams/{{.Name}}/members" class="inline">
+    <select name="login" aria-label="Add a member to {{.Name}}">
+      {{range $.Users}}<option value="{{.Login}}">{{.Login}}</option>{{end}}
+    </select>
+    <button type="submit" class="small">Add member</button>
+  </form>
+</section>
+{{else}}
+<section class="empty"><p>No teams yet.</p></section>
+{{end}}
+{{end}}

@@ -19,15 +19,14 @@ import (
 
 	"github.com/pulumi/pulumi/sdk/v3/go/common/apitype"
 
+	"stewrd/internal/access"
 	"stewrd/internal/keys"
 	"stewrd/internal/store"
 )
 
 type Config struct {
-	// Orgs every authenticated user belongs to, in addition to their personal org (their login).
-	Orgs []string
-	// DefaultOrg is returned from /api/user/organizations/default. Empty means the user's login.
-	DefaultOrg string
+	// Org is the installation's org: the first part of every stack name (ADR 0001).
+	Org string
 	// MaxBodyBytes caps (decompressed) request bodies.
 	MaxBodyBytes int64
 	// LeaseDuration is the initial update lease; the CLI renews it while running.
@@ -125,33 +124,36 @@ func (s *Server) apiHandler() http.Handler {
 	// Projects & stacks.
 	mux.HandleFunc("HEAD /api/stacks/{org}/{project}", s.user(s.projectExists))
 	mux.HandleFunc("POST /api/stacks/{org}/{project}", s.user(s.createStack))
-	mux.HandleFunc("GET "+stackPath, s.stack(s.getStack))
-	mux.HandleFunc("DELETE "+stackPath, s.stack(s.deleteStack))
-	mux.HandleFunc("POST "+stackPath+"/rename", s.stack(s.renameStack))
-	mux.HandleFunc("PATCH "+stackPath+"/tags", s.stack(s.updateTags))
-	mux.HandleFunc("GET "+stackPath+"/export", s.stack(s.exportStack))
-	mux.HandleFunc("GET "+stackPath+"/export/{version}", s.stack(s.exportStack))
-	mux.HandleFunc("POST "+stackPath+"/import", s.stack(s.importStack))
-	mux.HandleFunc("GET "+stackPath+"/outputs", s.stack(s.stackOutputs))
-	mux.HandleFunc("GET "+stackPath+"/updates", s.stack(s.history))
-	mux.HandleFunc("GET "+stackPath+"/updates/latest", s.stack(s.latestUpdate))
-	mux.HandleFunc("GET "+stackPath+"/updates/{version}", s.stack(s.updateByVersion))
+	// Every stack route names the action it performs; see access.Needs for the level each needs.
+	mux.HandleFunc("GET "+stackPath, s.stack(access.ViewStack, s.getStack))
+	mux.HandleFunc("DELETE "+stackPath, s.stack(access.Delete, s.deleteStack))
+	mux.HandleFunc("POST "+stackPath+"/rename", s.stack(access.Rename, s.renameStack))
+	mux.HandleFunc("PATCH "+stackPath+"/tags", s.stack(access.EditTags, s.updateTags))
+	mux.HandleFunc("GET "+stackPath+"/export", s.stack(access.ReadState, s.exportStack))
+	mux.HandleFunc("GET "+stackPath+"/export/{version}", s.stack(access.ReadState, s.exportStack))
+	mux.HandleFunc("POST "+stackPath+"/import", s.stack(access.ChangeStack, s.importStack))
+	mux.HandleFunc("GET "+stackPath+"/outputs", s.stack(access.ReadState, s.stackOutputs))
+	mux.HandleFunc("GET "+stackPath+"/updates", s.stack(access.ViewStack, s.history))
+	mux.HandleFunc("GET "+stackPath+"/updates/latest", s.stack(access.ViewStack, s.latestUpdate))
+	mux.HandleFunc("GET "+stackPath+"/updates/{version}", s.stack(access.ViewStack, s.updateByVersion))
 
-	// Managed secrets.
-	mux.HandleFunc("POST "+stackPath+"/encrypt", s.stack(s.encrypt))
-	mux.HandleFunc("POST "+stackPath+"/decrypt", s.stack(s.decrypt))
-	mux.HandleFunc("POST "+stackPath+"/batch-encrypt", s.stack(s.batchEncrypt))
-	mux.HandleFunc("POST "+stackPath+"/batch-decrypt", s.stack(s.batchDecrypt))
-	mux.HandleFunc("POST "+stackPath+"/decrypt/log-decryption", s.stack(noContent))
-	mux.HandleFunc("POST "+stackPath+"/decrypt/log-batch-decryption", s.stack(noContent))
+	// Managed secrets. Read access is enough to decrypt (ADR 0005).
+	mux.HandleFunc("POST "+stackPath+"/encrypt", s.stack(access.Encrypt, s.encrypt))
+	mux.HandleFunc("POST "+stackPath+"/decrypt", s.stack(access.Decrypt, s.decrypt))
+	mux.HandleFunc("POST "+stackPath+"/batch-encrypt", s.stack(access.Encrypt, s.batchEncrypt))
+	mux.HandleFunc("POST "+stackPath+"/batch-decrypt", s.stack(access.Decrypt, s.batchDecrypt))
+	mux.HandleFunc("POST "+stackPath+"/decrypt/log-decryption", s.stack(access.Decrypt, noContent))
+	mux.HandleFunc("POST "+stackPath+"/decrypt/log-batch-decryption", s.stack(access.Decrypt, noContent))
 
-	// Update lifecycle.
-	for _, kind := range []string{"update", "preview", "refresh", "destroy"} {
-		mux.HandleFunc("POST "+stackPath+"/"+kind, s.stack(s.createUpdate(kind)))
+	// Operations. Previews need read; everything that changes the stack needs write. Starting an
+	// operation re-checks by its kind, since the CLI starts every kind through the same URL.
+	mux.HandleFunc("POST "+stackPath+"/preview", s.stack(access.Preview, s.createUpdate("preview")))
+	for _, kind := range []string{"update", "refresh", "destroy"} {
+		mux.HandleFunc("POST "+stackPath+"/"+kind, s.stack(access.ChangeStack, s.createUpdate(kind)))
 	}
-	mux.HandleFunc("GET "+updatePath, s.stack(s.getUpdateStatus))
-	mux.HandleFunc("POST "+updatePath, s.stack(s.startUpdate))
-	mux.HandleFunc("POST "+updatePath+"/cancel", s.stack(s.cancelUpdate))
+	mux.HandleFunc("GET "+updatePath, s.stack(access.ViewStack, s.getUpdateStatus))
+	mux.HandleFunc("POST "+updatePath, s.stack(access.Preview, s.startUpdate))
+	mux.HandleFunc("POST "+updatePath+"/cancel", s.stack(access.ChangeStack, s.cancelUpdate))
 	mux.HandleFunc("PATCH "+updatePath+"/checkpoint", s.lease(s.patchCheckpoint))
 	mux.HandleFunc("POST "+updatePath+"/events", s.lease(s.postEvent))
 	mux.HandleFunc("POST "+updatePath+"/events/batch", s.lease(s.postEventBatch))
@@ -207,19 +209,11 @@ func (s *Server) decompress(next http.Handler) http.Handler {
 // ---- auth ----
 
 type principal struct {
-	login     string
+	user      *store.User
 	tokenName string
-	orgs      []string
 }
 
-func (p principal) memberOf(org string) bool {
-	for _, o := range p.orgs {
-		if o == org {
-			return true
-		}
-	}
-	return false
-}
+func (p principal) login() string { return p.user.Login }
 
 type ctxKey int
 
@@ -227,8 +221,10 @@ const (
 	principalKey ctxKey = iota
 	stackKey
 	updateKey
+	levelKey
 )
 
+// authenticate resolves an access token to an enabled user.
 func (s *Server) authenticate(r *http.Request) (principal, bool) {
 	scheme, tok, ok := strings.Cut(r.Header.Get("Authorization"), " ")
 	if !ok || scheme != "token" || tok == "" {
@@ -238,21 +234,15 @@ func (s *Server) authenticate(r *http.Request) (principal, bool) {
 	if err != nil {
 		return principal{}, false
 	}
-	return principal{login: login, tokenName: name, orgs: s.OrgsFor(login)}, true
-}
-
-// OrgsFor returns the orgs a user belongs to: their personal org plus the configured ones.
-func (s *Server) OrgsFor(login string) []string {
-	orgs := []string{login}
-	for _, o := range s.cfg.Orgs {
-		if o != login {
-			orgs = append(orgs, o)
-		}
+	u, err := s.store.GetUser(r.Context(), login)
+	if err != nil || u.Disabled {
+		return principal{}, false
 	}
-	return orgs
+	return principal{user: u, tokenName: name}, true
 }
 
-// user requires a valid access token.
+// user requires a valid access token for an enabled user, and that any org in the path is the
+// installation's org.
 func (s *Server) user(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, ok := s.authenticate(r)
@@ -260,7 +250,7 @@ func (s *Server) user(h http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "Unauthorized: No credentials provided or are invalid.")
 			return
 		}
-		if org := r.PathValue("org"); org != "" && !p.memberOf(org) {
+		if org := r.PathValue("org"); org != "" && org != s.cfg.Org {
 			writeError(w, http.StatusNotFound, fmt.Sprintf("Organization '%s' not found", org))
 			return
 		}
@@ -268,21 +258,58 @@ func (s *Server) user(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// stack requires a valid access token and loads the stack named in the path.
-func (s *Server) stack(h http.HandlerFunc) http.HandlerFunc {
+// stack requires a valid access token, loads the stack named in the path, and checks that the
+// user's access level on it allows action. Without any access the stack is reported as not
+// found, so its existence isn't revealed; with too little access the request is forbidden.
+func (s *Server) stack(action access.Action, h http.HandlerFunc) http.HandlerFunc {
 	return s.user(func(w http.ResponseWriter, r *http.Request) {
-		st, err := s.store.GetStack(r.Context(), r.PathValue("org"), r.PathValue("project"), r.PathValue("stack"))
-		if errors.Is(err, store.ErrNotFound) {
+		notFound := func() {
 			writeError(w, http.StatusNotFound, fmt.Sprintf("Stack '%s/%s/%s' not found",
 				r.PathValue("org"), r.PathValue("project"), r.PathValue("stack")))
+		}
+		st, err := s.store.GetStack(r.Context(), r.PathValue("org"), r.PathValue("project"), r.PathValue("stack"))
+		if errors.Is(err, store.ErrNotFound) {
+			notFound()
 			return
 		}
 		if err != nil {
 			s.internalError(w, err)
 			return
 		}
-		h(w, r.WithContext(context.WithValue(r.Context(), stackKey, st)))
+		level, err := s.levelOn(r, st)
+		if err != nil {
+			s.internalError(w, err)
+			return
+		}
+		if level == access.None {
+			notFound()
+			return
+		}
+		if !access.Allows(level, action) {
+			forbidden(w, action)
+			return
+		}
+		ctx := context.WithValue(r.Context(), stackKey, st)
+		h(w, r.WithContext(context.WithValue(ctx, levelKey, level)))
 	})
+}
+
+// levelOn is the requesting user's access level on st.
+func (s *Server) levelOn(r *http.Request, st *store.Stack) (access.Level, error) {
+	def, err := s.store.DefaultAccessLevel(r.Context())
+	if err != nil {
+		return access.None, err
+	}
+	grants, err := s.store.StackGrants(r.Context(), st.ID)
+	if err != nil {
+		return access.None, err
+	}
+	return access.Effective(principalFrom(r).user.Subject(), def, grants), nil
+}
+
+func forbidden(w http.ResponseWriter, a access.Action) {
+	writeError(w, http.StatusForbidden, fmt.Sprintf("Forbidden: you need %s access to this stack to %s",
+		access.Needs(a), a))
 }
 
 // lease requires "Authorization: update-token <lease>" matching the running update in the path.
@@ -323,6 +350,7 @@ func (s *Server) lease(h http.HandlerFunc) http.HandlerFunc {
 
 func principalFrom(r *http.Request) principal { return r.Context().Value(principalKey).(principal) }
 func stackFrom(r *http.Request) *store.Stack  { return r.Context().Value(stackKey).(*store.Stack) }
+func levelFrom(r *http.Request) access.Level  { return r.Context().Value(levelKey).(access.Level) }
 func updateFrom(r *http.Request) *store.Update {
 	return r.Context().Value(updateKey).(*store.Update)
 }

@@ -35,7 +35,7 @@ Or run the binary against any Postgres yourself:
 ```sh
 go build -o bin/stewrd ./cmd/stewrd
 STEWRD_DATABASE_URL=postgres://user:pass@host:5432/stewrd \
-STEWRD_USER=alice STEWRD_ORGS=acme ./bin/stewrd serve -addr :8080
+STEWRD_USER=alice STEWRD_ORG=acme ./bin/stewrd serve -addr :8080
 # On first start, a bootstrap access token is printed to the log (once).
 ```
 
@@ -82,10 +82,9 @@ Tokens are stored as SHA-256 hashes.
 | `STEWRD_KEY_PROVIDER` | `local` | where the master key comes from: `local`, `gcpkms://…` or `gcpsm://…` (see below) |
 | `STEWRD_PREVIOUS_KEY_PROVIDERS` | — | comma-separated providers kept only to read data keys they wrapped earlier |
 | `STEWRD_MASTER_KEY` | (generated file) | for `local`: base64 32-byte master key; takes precedence over `master.key` |
-| `STEWRD_USER` / `-user` | `admin` | login for the bootstrap token |
 | `STEWRD_BOOTSTRAP_TOKEN` | — | seed a known token instead of generating one (handy for CI) |
-| `STEWRD_ORGS` / `-orgs` | — | comma-separated orgs every user belongs to (plus their personal org) |
-| `STEWRD_DEFAULT_ORG` / `-default-org` | user login | org used when a stack name has no org |
+| `STEWRD_ORG` / `-org` | `default` | the installation's org: the first part of every stack name (ADR 0001) |
+| `STEWRD_USER` / `-user` | `admin` | the first admin; gets the bootstrap token |
 
 ## Secrets and the master key
 
@@ -120,6 +119,26 @@ for a test project, create a key (`gcloud kms keyrings create stewrd --location 
 run `make run` with `STEWRD_KEY_PROVIDER=gcpkms://projects/<p>/locations/europe-north1/keyRings/stewrd/cryptoKeys/master`,
 then follow `docs/local-testing.md`: `pulumi config set --secret` and `pulumi up` must work, and
 stewrd's log shows `key provider active=gcpkms:…`.
+
+## People and access
+
+An installation has **one org** (`STEWRD_ORG`); there are no personal orgs (ADR 0001).
+
+- **Roles:** members, and admins who manage people and teams and have admin access to every stack.
+- **Access levels on a stack:** read (view, read outputs and secrets, preview; ADR 0005), write
+  (also update, refresh, destroy, import, edit tags) and admin (also rename, delete, manage
+  access).
+- **Default access level:** what every member has on stacks they haven't been given anything more
+  specific for (`read` unless changed; `none` or `write` are possible).
+- **Teams:** get access levels on stacks; they never own them. Whoever creates a stack gets admin
+  on it.
+- **Without access:** a user with no access to a stack gets 404, as if it didn't exist; too little
+  access gets 403.
+
+Admins manage members, teams and the default level in the console under **Settings**, and access
+to a stack on its **Access** tab, which the stack's own admins can use too. From the command line,
+`stewrd users set -login alice -role admin` creates or promotes a user, e.g. if no admin can sign
+in, and `stewrd token create -user bob` creates a member with a token.
 
 ## Web console
 
@@ -188,9 +207,8 @@ It was last run green against pulumi CLI v3.274.1.
 
 ## Not implemented (prototype limits)
 
-- Multi-user authorization beyond "every user belongs to every org in `STEWRD_ORGS`". There are no
-  teams or RBAC.
-- Console editing (it's read-only), `pulumi logs`, Deployments, ESC environments, policy packs, service-backed stack
+- Single sign-on (tokens only, for now), per-token scopes, and an audit log.
+- `pulumi logs`, Deployments, ESC environments, policy packs, service-backed stack
   config (`PUT …/config`), webhooks, and the registry.
 - Journaling and delta checkpoints are not supported. Batch encrypt isn't advertised either, but
   both batch endpoints are implemented, and the CLI calls `batch-decrypt` regardless.

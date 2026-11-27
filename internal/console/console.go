@@ -22,6 +22,7 @@ import (
 
 	"github.com/pulumi/pulumi/sdk/v3/go/common/apitype"
 
+	"stewrd/internal/access"
 	"stewrd/internal/store"
 )
 
@@ -38,7 +39,7 @@ const (
 
 type Console struct {
 	store   *store.Store
-	orgsFor func(login string) []string
+	org     string // the installation's org
 	log     *slog.Logger
 	pages   map[string]*template.Template
 	opts    Options
@@ -57,8 +58,8 @@ type Options struct {
 	Warning string
 }
 
-func New(st *store.Store, orgsFor func(string) []string, log *slog.Logger, opts ...Options) (*Console, error) {
-	c := &Console{store: st, orgsFor: orgsFor, log: log, pages: map[string]*template.Template{},
+func New(st *store.Store, org string, log *slog.Logger, opts ...Options) (*Console, error) {
+	c := &Console{store: st, org: org, log: log, pages: map[string]*template.Template{},
 		shutdown: make(chan struct{})}
 	if len(opts) > 0 {
 		c.opts = opts[0]
@@ -66,7 +67,8 @@ func New(st *store.Store, orgsFor func(string) []string, log *slog.Logger, opts 
 	if c.opts.LiveFallbackPoll <= 0 {
 		c.opts.LiveFallbackPoll = 5 * time.Second
 	}
-	for _, page := range []string{"login", "stacks", "overview", "resources", "updates", "update"} {
+	for _, page := range []string{"login", "stacks", "overview", "resources", "updates", "update",
+		"members", "teams", "access"} {
 		t, err := template.New("layout.html").Funcs(funcs).ParseFS(templateFS,
 			"templates/layout.html", "templates/partials.html", "templates/"+page+".html")
 		if err != nil {
@@ -99,10 +101,44 @@ func (c *Console) Handler() http.Handler {
 	mux.HandleFunc("GET /{org}/{project}/{stack}/previews/{updateID}", c.auth(c.withStack(c.preview)))
 	mux.HandleFunc("GET /{org}/{project}/{stack}/updates/{version}/live", c.auth(c.withStack(c.liveByVersion)))
 	mux.HandleFunc("GET /{org}/{project}/{stack}/previews/{updateID}/live", c.auth(c.withStack(c.liveByID)))
+	mux.HandleFunc("GET /{org}/{project}/{stack}/access", c.auth(c.withStack(c.accessPage)))
+	mux.HandleFunc("POST /{org}/{project}/{stack}/access", c.auth(c.withStack(c.setAccess)))
+
+	// Org administration (org admins only).
+	mux.HandleFunc("GET /settings/members", c.auth(c.admin(c.membersPage)))
+	mux.HandleFunc("POST /settings/members", c.auth(c.admin(c.addMember)))
+	mux.HandleFunc("POST /settings/members/{login}", c.auth(c.admin(c.updateMember)))
+	mux.HandleFunc("POST /settings/default-access", c.auth(c.admin(c.setDefaultAccess)))
+	mux.HandleFunc("GET /settings/teams", c.auth(c.admin(c.teamsPage)))
+	mux.HandleFunc("POST /settings/teams", c.auth(c.admin(c.createTeam)))
+	mux.HandleFunc("POST /settings/teams/{team}/members", c.auth(c.admin(c.addTeamMember)))
+	mux.HandleFunc("POST /settings/teams/{team}/members/{login}/remove", c.auth(c.admin(c.removeTeamMember)))
+	mux.HandleFunc("POST /settings/teams/{team}/delete", c.auth(c.admin(c.deleteTeam)))
+
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		c.notFound(w, r, "Page not found")
 	})
-	return securityHeaders(mux)
+	return securityHeaders(sameOrigin(mux))
+}
+
+// sameOrigin rejects state-changing requests that come from another site (CSRF). Session cookies
+// are SameSite=Lax too; this also covers browsers and setups where that isn't enough.
+func sameOrigin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+				http.Error(w, "cross-site request refused", http.StatusForbidden)
+				return
+			}
+			if o := r.Header.Get("Origin"); o != "" {
+				if u, err := url.Parse(o); err != nil || u.Host != r.Host {
+					http.Error(w, "cross-site request refused", http.StatusForbidden)
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func securityHeaders(next http.Handler) http.Handler {
@@ -118,33 +154,46 @@ func securityHeaders(next http.Handler) http.Handler {
 
 // ---- auth ----
 
+// viewer is the signed-in user.
 type viewer struct {
 	Login string
-	Orgs  []string
+	Role  access.Role
+	Org   string
+	user  *store.User
 }
 
-func (v viewer) memberOf(org string) bool {
-	for _, o := range v.Orgs {
-		if o == org {
-			return true
-		}
-	}
-	return false
-}
+func (v viewer) IsAdmin() bool { return v.Role == access.RoleAdmin }
 
 type ctxHandler func(w http.ResponseWriter, r *http.Request, v viewer)
 
+// auth requires a console session for an enabled user.
 func (c *Console) auth(h ctxHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		ck, err := r.Cookie(cookieName)
-		if err == nil {
+		if ck, err := r.Cookie(cookieName); err == nil {
 			if login, err := c.store.LookupSession(r.Context(), ck.Value); err == nil {
-				h(w, r, viewer{Login: login, Orgs: c.orgsFor(login)})
-				return
+				if u, err := c.store.GetUser(r.Context(), login); err == nil && !u.Disabled {
+					h(w, r, viewer{Login: u.Login, Role: u.Role, Org: c.org, user: u})
+					return
+				}
 			}
 		}
 		http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
 	}
+}
+
+// admin requires an org admin.
+func (c *Console) admin(h ctxHandler) ctxHandler {
+	return func(w http.ResponseWriter, r *http.Request, v viewer) {
+		if !v.IsAdmin() {
+			c.forbidden(w, v, "Only org admins can manage members and teams.")
+			return
+		}
+		h(w, r, v)
+	}
+}
+
+func (c *Console) forbidden(w http.ResponseWriter, v viewer, msg string) {
+	c.render(w, http.StatusForbidden, "stacks", map[string]any{"Viewer": v, "Forbidden": msg})
 }
 
 func safeNext(next string) string {
@@ -162,6 +211,11 @@ func (c *Console) login(w http.ResponseWriter, r *http.Request) {
 	next := safeNext(r.FormValue("next"))
 	tok := strings.TrimSpace(r.FormValue("token"))
 	login, _, err := c.store.LookupToken(r.Context(), tok)
+	if err == nil {
+		if u, uerr := c.store.GetUser(r.Context(), login); uerr != nil || u.Disabled {
+			err = store.ErrNotFound
+		}
+	}
 	if tok == "" || err != nil {
 		c.render(w, http.StatusUnauthorized, "login", map[string]any{"Next": next, "Error": "That access token isn't valid."})
 		return
@@ -224,12 +278,22 @@ type stackRow struct {
 
 func (c *Console) stacks(w http.ResponseWriter, r *http.Request, v viewer) {
 	org := r.PathValue("org")
-	if org != "" && !v.memberOf(org) {
+	if org != "" && org != c.org {
 		c.notFound(w, r, fmt.Sprintf("Organization %q not found", org))
 		return
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	items, err := c.store.ListStacks(r.Context(), store.StackListFilter{Orgs: v.Orgs, Org: org})
+	items, err := c.store.ListStacks(r.Context(), store.StackListFilter{Orgs: []string{c.org}})
+	if err != nil {
+		c.serverError(w, err)
+		return
+	}
+	def, err := c.store.DefaultAccessLevel(r.Context())
+	if err != nil {
+		c.serverError(w, err)
+		return
+	}
+	grants, err := c.store.AllGrants(r.Context())
 	if err != nil {
 		c.serverError(w, err)
 		return
@@ -237,6 +301,9 @@ func (c *Console) stacks(w http.ResponseWriter, r *http.Request, v viewer) {
 	var rows []stackRow
 	projects := map[string]bool{}
 	for _, it := range items {
+		if !access.Allows(access.Effective(v.user.Subject(), def, grants[it.ID]), access.ViewStack) {
+			continue
+		}
 		full := it.Org + "/" + it.Project + "/" + it.Name
 		if q != "" && !strings.Contains(strings.ToLower(full), strings.ToLower(q)) {
 			continue
@@ -272,27 +339,42 @@ type stackCtx struct {
 	Locked bool
 	// LiveURL links to the running update's page, when there is one.
 	LiveURL string
+	// Level is the viewer's access level on the stack.
+	Level access.Level
 }
+
+// CanManageAccess reports whether the viewer may change who has access to the stack.
+func (s stackCtx) CanManageAccess() bool { return access.Allows(s.Level, access.ManageAccess) }
 
 type stackHandler func(w http.ResponseWriter, r *http.Request, v viewer, st stackCtx)
 
 func (c *Console) withStack(h stackHandler) ctxHandler {
 	return func(w http.ResponseWriter, r *http.Request, v viewer) {
 		org, project, name := r.PathValue("org"), r.PathValue("project"), r.PathValue("stack")
-		if !v.memberOf(org) {
-			c.notFound(w, r, fmt.Sprintf("Stack %s/%s/%s not found", org, project, name))
+		notFound := func() { c.notFound(w, r, fmt.Sprintf("Stack %s/%s/%s not found", org, project, name)) }
+		if org != c.org {
+			notFound()
 			return
 		}
 		st, err := c.store.GetStack(r.Context(), org, project, name)
 		if errors.Is(err, store.ErrNotFound) {
-			c.notFound(w, r, fmt.Sprintf("Stack %s/%s/%s not found", org, project, name))
+			notFound()
 			return
 		}
 		if err != nil {
 			c.serverError(w, err)
 			return
 		}
-		sc := stackCtx{Stack: st, Path: "/" + org + "/" + project + "/" + name}
+		level, err := c.levelOn(r, v, st)
+		if err != nil {
+			c.serverError(w, err)
+			return
+		}
+		if level == access.None {
+			notFound() // don't reveal stacks the viewer can't see
+			return
+		}
+		sc := stackCtx{Stack: st, Path: "/" + org + "/" + project + "/" + name, Level: level}
 		if st.ActiveUpdate != "" {
 			if u, err := c.store.GetUpdate(r.Context(), st.ID, st.ActiveUpdate); err == nil &&
 				u.Status == "running" && u.LeaseExpires > time.Now().Unix() {
@@ -306,6 +388,18 @@ func (c *Console) withStack(h stackHandler) ctxHandler {
 		}
 		h(w, r, v, sc)
 	}
+}
+
+func (c *Console) levelOn(r *http.Request, v viewer, st *store.Stack) (access.Level, error) {
+	def, err := c.store.DefaultAccessLevel(r.Context())
+	if err != nil {
+		return access.None, err
+	}
+	grants, err := c.store.StackGrants(r.Context(), st.ID)
+	if err != nil {
+		return access.None, err
+	}
+	return access.Effective(v.user.Subject(), def, grants), nil
 }
 
 func (c *Console) basePage(v viewer, st stackCtx, tab string) map[string]any {

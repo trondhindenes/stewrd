@@ -1,5 +1,11 @@
 {{define "content"}}
-{{if .NotFound}}
+{{if .Forbidden}}
+<section class="empty">
+  <h1>Not allowed</h1>
+  <p>{{.Forbidden}}</p>
+  <p><a href="/">Back to stacks</a></p>
+</section>
+{{else if .NotFound}}
 <section class="empty">
   <h1>Not found</h1>
   <p>{{.NotFound}}</p>

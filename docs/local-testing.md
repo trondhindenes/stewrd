@@ -18,8 +18,8 @@ make run
 This starts Postgres and a stand-in for Google Cloud Storage with Docker Compose (`make dev`),
 builds stewrd, and runs it on `127.0.0.1:8080` with these settings:
 
-- `STEWRD_USER` is your login. You also get a personal org with the same name (`me`).
-- `STEWRD_ORGS` adds a shared org, `demo-org`, which this guide uses.
+- `STEWRD_USER` is your login, and you're the first org admin.
+- `STEWRD_ORG` is the installation's one org, `demo-org`. Every stack name starts with it.
 - `STEWRD_BOOTSTRAP_TOKEN` sets a known access token. If you leave it out, the server makes a random
   token on first start and prints it once in its log.
 - State lives in the compose Postgres and GCS stand-in, and the generated `master.key` in `./data`. To start
@@ -45,7 +45,7 @@ pulumi login http://127.0.0.1:8080
 pulumi whoami -v
 ```
 
-`whoami -v` should print `User: me` and `Organizations: me, demo-org`.
+`whoami -v` should print `User: me` and `Organizations: demo-org`.
 
 > To go back to your normal setup, open a new shell, or run
 > `unset PULUMI_HOME PULUMI_ACCESS_TOKEN PULUMI_CONSOLE_DOMAIN`.
@@ -156,7 +156,8 @@ running, so remember to destroy it afterwards.
 | Symptom | Cause / fix |
 |---|---|
 | `[401] Unauthorized` | `PULUMI_ACCESS_TOKEN` doesn't match a server token. Check the bootstrap token, or create one with `STEWRD_DATABASE_URL=postgres://stewrd:stewrd@127.0.0.1:55432/stewrd?sslmode=disable ./bin/stewrd token create -user me`. |
-| `Organization 'x' not found` | The org in the stack name isn't `me` or one of the orgs in `STEWRD_ORGS`. |
+| `Organization 'x' not found` | The org in the stack name isn't the installation's org (`STEWRD_ORG`, `demo-org` here). |
+| `[403] Forbidden: you need write access…` | Your access level on that stack is too low. An org admin can change it on the stack's **Access** tab in the console. |
 | `address already in use` | Something else is on port 8080. Use `-addr 127.0.0.1:<other port>` and change the URLs above to match. |
 | No console links in CLI output | Set `PULUMI_CONSOLE_DOMAIN=127.0.0.1:8080` (host:port, no scheme). |
 | CLI still talks to your old backend | `PULUMI_HOME` isn't exported in this shell. Check with `pulumi whoami -v`. |

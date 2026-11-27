@@ -41,7 +41,7 @@ curl -sf -o /dev/null -X POST "$STORAGE_EMULATOR_HOST/storage/v1/b?project=dev" 
 
 STEWRD_DATABASE_URL="postgres://stewrd:stewrd@127.0.0.1:$PG_PORT/$DB?sslmode=disable" \
 STEWRD_CHECKPOINT_STORE="gs://stewrd-dev/$DB/" \
-STEWRD_DATA_DIR=$WORK/data STEWRD_BOOTSTRAP_TOKEN=$TOKEN STEWRD_USER=tester STEWRD_ORGS=acme \
+STEWRD_DATA_DIR=$WORK/data STEWRD_BOOTSTRAP_TOKEN=$TOKEN STEWRD_USER=tester STEWRD_ORG=acme \
   "$WORK/stewrd" serve -addr "127.0.0.1:$PORT" >"$WORK/server.log" 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 50); do curl -sf "$URL/api/capabilities" >/dev/null && break; sleep 0.1; done
@@ -112,8 +112,8 @@ pulumi preview --expect-no-changes >/dev/null && pass "preview: no changes" || f
 step "tags / ls / history"
 pulumi stack tag set owner tester
 pulumi stack tag get owner | grep -qx tester && pass "tag set/get" || fail tags
-pulumi stack ls | grep -q 'acme/dev' && pass "stack ls" || fail "stack ls"
-pulumi stack ls --tag owner=tester | grep -q 'acme/dev' && pass "stack ls --tag" || fail "stack ls --tag"
+pulumi stack ls | grep -qE '^(acme\/)?dev' && pass "stack ls" || fail "stack ls"
+pulumi stack ls --tag owner=tester | grep -qE '^(acme\/)?dev' && pass "stack ls --tag" || fail "stack ls --tag"
 HIST=$(pulumi stack history --json)
 n=$(echo "$HIST" | grep -c '"kind"' || true)
 [ "$n" = 4 ] && pass "history has 4 entries (update, cancelled, import, refresh)" || fail "history entries: $n"
@@ -135,6 +135,14 @@ done
 pass "console pages render"
 curl -s -b "$JAR" "$URL/acme/demo/prod/resources" | grep -q "$PET" && pass "console lists resources" || fail "console resources"
 if curl -s -b "$JAR" "$URL/acme/demo/prod" | grep -q hunter2; then fail "console leaked a secret"; else pass "console masks secrets"; fi
+
+step "access levels"
+DBENV=(STEWRD_DATABASE_URL="postgres://stewrd:stewrd@127.0.0.1:$PG_PORT/$DB?sslmode=disable" STEWRD_CHECKPOINT_STORE="gs://stewrd-dev/$DB/" STEWRD_DATA_DIR=$WORK/data)
+VIEWER_TOKEN=$(env "${DBENV[@]}" "$WORK/stewrd" token create -user viewer 2>/dev/null)
+[ -n "$VIEWER_TOKEN" ] || fail "token create for viewer"
+PULUMI_ACCESS_TOKEN=$VIEWER_TOKEN pulumi stack output petName >/dev/null 2>&1 && pass "a reader can read outputs" || fail "reader stack output"
+if PULUMI_ACCESS_TOKEN=$VIEWER_TOKEN pulumi up --yes >"$WORK/viewer-up.out" 2>&1; then fail "a reader ran pulumi up"; fi
+grep -q 'need write access' "$WORK/viewer-up.out" && pass "a reader can't run pulumi up (403)" || fail "unexpected: $(tail -3 "$WORK/viewer-up.out")"
 
 step "keys rewrap"
 out=$(STEWRD_DATABASE_URL="postgres://stewrd:stewrd@127.0.0.1:$PG_PORT/$DB?sslmode=disable" \

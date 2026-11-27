@@ -134,7 +134,9 @@ type StackCipher struct {
 	aad  []byte
 }
 
-func (c *StackCipher) Encrypt(plaintext []byte) ([]byte, error) { return seal(c.aead, plaintext, c.aad) }
+func (c *StackCipher) Encrypt(plaintext []byte) ([]byte, error) {
+	return seal(c.aead, plaintext, c.aad)
+}
 func (c *StackCipher) Decrypt(ciphertext []byte) ([]byte, error) {
 	return open(c.aead, ciphertext, c.aad)
 }

@@ -34,4 +34,4 @@ e2e: dev
 run: dev build
 	STEWRD_DATABASE_URL='$(DATABASE_URL)' STEWRD_CHECKPOINT_STORE=gs://$(DEV_BUCKET)/local/ \
 	STEWRD_BOOTSTRAP_TOKEN=local-test-token \
-	STEWRD_USER=me STEWRD_ORGS=demo-org ./bin/stewrd serve -addr 127.0.0.1:$${PORT:-8080}
+	STEWRD_USER=me STEWRD_ORG=demo-org ./bin/stewrd serve -addr 127.0.0.1:$${PORT:-8080}

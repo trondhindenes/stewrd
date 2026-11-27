@@ -193,6 +193,11 @@ func isUniqueViolation(err error) bool {
 	return errors.As(err, &pe) && pe.Code == "23505"
 }
 
+func isForeignKeyViolation(err error) bool {
+	var pe *pgconn.PgError
+	return errors.As(err, &pe) && pe.Code == "23503"
+}
+
 // ---- tokens ----
 
 // CreateToken stores a new access token for user and returns its plaintext (shown once).
@@ -201,8 +206,12 @@ func (s *Store) CreateToken(ctx context.Context, user, name string) (string, err
 	return tok, s.AddToken(ctx, user, name, tok)
 }
 
-// AddToken stores a caller-supplied token (used to seed a known token for tests/bootstrap).
+// AddToken stores a caller-supplied token (used to seed a known token for tests/bootstrap). The
+// user is created as a member if they don't exist yet.
 func (s *Store) AddToken(ctx context.Context, user, name, tok string) error {
+	if err := s.EnsureUser(ctx, user); err != nil {
+		return err
+	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO tokens(hash, user_login, name, created) VALUES($1,$2,$3,$4)
 		 ON CONFLICT(hash) DO UPDATE SET user_login=excluded.user_login, name=excluded.name`,
@@ -282,8 +291,9 @@ func (s *Store) ProjectExists(ctx context.Context, org, project string) (bool, e
 	return ok, err
 }
 
-// CreateStack inserts a stack. If initialState is non-nil it becomes checkpoint version 1.
-func (s *Store) CreateStack(ctx context.Context, st *Stack, initialState []byte) error {
+// CreateStack inserts a stack. If initialState is non-nil it becomes checkpoint version 1. If
+// creator is set, that user gets Admin on the stack.
+func (s *Store) CreateStack(ctx context.Context, st *Stack, initialState []byte, creator string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -301,6 +311,12 @@ func (s *Store) CreateStack(ctx context.Context, st *Stack, initialState []byte)
 	}
 	if initialState != nil {
 		if err := s.putCheckpoint(ctx, tx, st.ID, st.Version, initialState); err != nil {
+			return err
+		}
+	}
+	if creator != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO stack_access(stack_id, kind, name, level)
+			VALUES($1, 'user', $2, 'admin')`, st.ID, creator); err != nil {
 			return err
 		}
 	}

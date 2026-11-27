@@ -16,6 +16,7 @@ import (
 	"github.com/pulumi/pulumi/sdk/v3/go/common/apitype"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/tokens"
 
+	"stewrd/internal/access"
 	"stewrd/internal/keys"
 	"stewrd/internal/store"
 )
@@ -56,23 +57,21 @@ type serviceUser struct {
 
 func (s *Server) getUser(w http.ResponseWriter, r *http.Request) {
 	p := principalFrom(r)
-	u := serviceUser{
-		ID: p.login, GitHubLogin: p.login, Name: p.login,
-		Organizations: []serviceUserInfo{}, Identities: []string{},
-		TokenInfo: &serviceTokenInfo{Name: p.tokenName},
+	name := p.user.Name
+	if name == "" {
+		name = p.login()
 	}
-	for _, o := range p.orgs {
-		u.Organizations = append(u.Organizations, serviceUserInfo{Name: o, GitHubLogin: o})
-	}
-	writeJSON(w, http.StatusOK, u)
+	// There are no personal orgs (ADR 0001): every user belongs to the installation's one org.
+	writeJSON(w, http.StatusOK, serviceUser{
+		ID: p.login(), GitHubLogin: p.login(), Name: name, Email: p.user.Email,
+		Organizations: []serviceUserInfo{{Name: s.cfg.Org, GitHubLogin: s.cfg.Org}},
+		Identities:    []string{},
+		TokenInfo:     &serviceTokenInfo{Name: p.tokenName},
+	})
 }
 
-func (s *Server) getDefaultOrg(w http.ResponseWriter, r *http.Request) {
-	org := s.cfg.DefaultOrg
-	if org == "" {
-		org = principalFrom(r).login
-	}
-	writeJSON(w, http.StatusOK, apitype.GetDefaultOrganizationResponse{GitHubLogin: org})
+func (s *Server) getDefaultOrg(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, apitype.GetDefaultOrganizationResponse{GitHubLogin: s.cfg.Org})
 }
 
 // ---- stacks ----
@@ -80,21 +79,46 @@ func (s *Server) getDefaultOrg(w http.ResponseWriter, r *http.Request) {
 func (s *Server) listStacks(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	items, err := s.store.ListStacks(r.Context(), store.StackListFilter{
-		Orgs: principalFrom(r).orgs, Org: q.Get("organization"), Project: q.Get("project"),
+		Orgs: []string{s.cfg.Org}, Org: q.Get("organization"), Project: q.Get("project"),
 		TagName: q.Get("tagName"), TagValue: q.Get("tagValue"),
 	})
 	if err != nil {
 		s.internalError(w, err)
 		return
 	}
+	readable, err := s.readable(r, items)
+	if err != nil {
+		s.internalError(w, err)
+		return
+	}
 	resp := apitype.ListStacksResponse{Stacks: []apitype.StackSummary{}}
-	for _, it := range items {
+	for _, it := range readable {
 		resp.Stacks = append(resp.Stacks, apitype.StackSummary{
 			ID: it.ID, OrgName: it.Org, ProjectName: it.Project, StackName: it.Name,
 			LastUpdate: it.LastUpdate, ResourceCount: it.ResourceCount,
 		})
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// readable keeps the stacks the requesting user may view.
+func (s *Server) readable(r *http.Request, items []store.StackListItem) ([]store.StackListItem, error) {
+	def, err := s.store.DefaultAccessLevel(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	grants, err := s.store.AllGrants(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	sub := principalFrom(r).user.Subject()
+	var out []store.StackListItem
+	for _, it := range items {
+		if access.Allows(access.Effective(sub, def, grants[it.ID]), access.ViewStack) {
+			out = append(out, it)
+		}
+	}
+	return out, nil
 }
 
 func (s *Server) projectExists(w http.ResponseWriter, r *http.Request) {
@@ -143,7 +167,8 @@ func (s *Server) createStack(w http.ResponseWriter, r *http.Request) {
 		}
 		st.Version = 1
 	}
-	if err := s.store.CreateStack(r.Context(), st, initial); err != nil {
+	// The creator gets Admin on the stack (ADR 0001).
+	if err := s.store.CreateStack(r.Context(), st, initial, principalFrom(r).login()); err != nil {
 		if errors.Is(err, store.ErrConflict) {
 			writeError(w, http.StatusConflict, fmt.Sprintf("Conflict: Stack '%s' already exists", req.StackName))
 			return
@@ -587,6 +612,11 @@ func (s *Server) loadUpdate(w http.ResponseWriter, r *http.Request) (*store.Upda
 func (s *Server) startUpdate(w http.ResponseWriter, r *http.Request) {
 	u, ok := s.loadUpdate(w, r)
 	if !ok {
+		return
+	}
+	// The route only checked for preview access; operations that change the stack need more.
+	if u.Kind != "preview" && !access.Allows(levelFrom(r), access.ChangeStack) {
+		forbidden(w, access.ChangeStack)
 		return
 	}
 	var req apitype.StartUpdateRequest

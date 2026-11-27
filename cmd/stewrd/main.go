@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"stewrd/internal/access"
 	"stewrd/internal/blob"
 	"stewrd/internal/console"
 	"stewrd/internal/keys"
@@ -52,8 +53,10 @@ func run(args []string) error {
 		return token(args)
 	case "keys":
 		return keysCmd(args)
+	case "users":
+		return usersCmd(args)
 	default:
-		return fmt.Errorf("unknown command %q (want serve | token create | keys rewrap)", cmd)
+		return fmt.Errorf("unknown command %q (want serve | token create | users set | keys rewrap)", cmd)
 	}
 }
 
@@ -102,9 +105,8 @@ func serve(args []string) error {
 	var sc storeConfig
 	sc.flags(fs)
 	dataDir := &sc.dataDir
-	user := fs.String("user", env("STEWRD_USER", "admin"), "login for the bootstrap token")
-	orgs := fs.String("orgs", env("STEWRD_ORGS", ""), "comma-separated orgs every user belongs to")
-	defaultOrg := fs.String("default-org", env("STEWRD_DEFAULT_ORG", ""), "default org (defaults to user login)")
+	user := fs.String("user", env("STEWRD_USER", "admin"), "login of the first admin (gets the bootstrap token)")
+	org := fs.String("org", env("STEWRD_ORG", "default"), "the installation's org: the first part of every stack name")
 	noConsole := fs.Bool("no-console", os.Getenv("STEWRD_NO_CONSOLE") != "", "disable the web console")
 	drainDelay := fs.Duration("drain-delay", envDuration("STEWRD_DRAIN_DELAY", 5*time.Second),
 		"on shutdown, how long /readyz fails before the server stops accepting connections")
@@ -137,9 +139,14 @@ func serve(args []string) error {
 		log.Info("key provider", "active", kr.Active().ID())
 	}
 
+	// Bootstrap: the first admin. With STEWRD_BOOTSTRAP_TOKEN they get that token (every start);
+	// otherwise a token is generated once, when there are no tokens at all.
 	ctx := context.Background()
 	if tok := os.Getenv("STEWRD_BOOTSTRAP_TOKEN"); tok != "" {
 		if err := st.AddToken(ctx, *user, "bootstrap", tok); err != nil {
+			return err
+		}
+		if err := st.CreateUser(ctx, *user, access.RoleAdmin); err != nil {
 			return err
 		}
 	} else if n, err := st.CountTokens(ctx); err != nil {
@@ -149,14 +156,10 @@ func serve(args []string) error {
 		if err != nil {
 			return err
 		}
-		log.Info("created bootstrap access token (shown once)", "user", *user, "token", tok)
-	}
-
-	var orgList []string
-	for _, o := range strings.Split(*orgs, ",") {
-		if o = strings.TrimSpace(o); o != "" {
-			orgList = append(orgList, o)
+		if err := st.CreateUser(ctx, *user, access.RoleAdmin); err != nil {
+			return err
 		}
+		log.Info("created the first admin and their access token (shown once)", "user", *user, "token", tok)
 	}
 	var retention store.Retention
 	if retention.Previews, err = parseDays(*previewRetention); err != nil {
@@ -167,7 +170,7 @@ func serve(args []string) error {
 	}
 	go maintain(st, retention, log)
 
-	srv := server.New(server.Config{Orgs: orgList, DefaultOrg: *defaultOrg}, st, kr, log)
+	srv := server.New(server.Config{Org: *org}, st, kr, log)
 	var consoleHandler http.Handler
 	var con *console.Console
 	if !*noConsole {
@@ -176,7 +179,7 @@ func serve(args []string) error {
 			copts.Warning = "The master key protecting every secret is stored in a local file on the server. " +
 				"Back it up, or move it to a key service (see the README)."
 		}
-		con, err = console.New(st, srv.OrgsFor, log, copts)
+		con, err = console.New(st, *org, log, copts)
 		if err != nil {
 			return err
 		}
@@ -331,5 +334,40 @@ func keysCmd(args []string) error {
 		return fmt.Errorf("after moving %d keys: %w", moved, err)
 	}
 	fmt.Printf("moved %d data keys to %s\n", moved, kr.Active().ID())
+	return nil
+}
+
+// usersCmd creates or updates a user from the command line, e.g. to make someone an admin when
+// no admin can sign in: stewrd users set -login alice -role admin
+func usersCmd(args []string) error {
+	if len(args) == 0 || args[0] != "set" {
+		return errors.New("usage: stewrd users set -login L [-role member|admin] [-disabled=true|false]")
+	}
+	fs := flag.NewFlagSet("users set", flag.ExitOnError)
+	var sc storeConfig
+	sc.flags(fs)
+	login := fs.String("login", "", "user login")
+	role := fs.String("role", "member", "member or admin")
+	disabled := fs.String("disabled", "", "true or false (unchanged if empty)")
+	_ = fs.Parse(args[1:])
+	r, err := access.ParseRole(*role)
+	if err != nil {
+		return err
+	}
+	st, err := openStore(sc, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	ctx := context.Background()
+	if err := st.CreateUser(ctx, *login, r); err != nil {
+		return err
+	}
+	if *disabled != "" {
+		if err := st.SetUserDisabled(ctx, *login, *disabled == "true"); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("%s is now %s\n", *login, r)
 	return nil
 }

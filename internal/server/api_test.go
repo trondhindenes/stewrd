@@ -16,6 +16,7 @@ import (
 
 	"github.com/pulumi/pulumi/sdk/v3/go/common/apitype"
 
+	"stewrd/internal/access"
 	"stewrd/internal/blob"
 	"stewrd/internal/keys"
 	"stewrd/internal/keys/keystest"
@@ -57,6 +58,9 @@ func newEnv(t *testing.T, opts ...envOpts) *env {
 	e.blobs = b
 	e.addServer(e.opts)
 	st := e.openStore()
+	if err := st.CreateUser(context.Background(), "alice", access.RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
 	if err := st.AddToken(context.Background(), "alice", "test", testToken); err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +90,7 @@ func (e *env) addServer(o envOpts) *httptest.Server {
 		kr = keys.NewKeyring(local)
 	}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv := server.New(server.Config{Orgs: []string{"acme"}, LeaseDuration: o.lease, KeyCacheTTL: o.keyCacheTTL},
+	srv := server.New(server.Config{Org: "acme", LeaseDuration: o.lease, KeyCacheTTL: o.keyCacheTTL},
 		e.openStore(), kr, log)
 	hs := httptest.NewServer(srv.Handler(nil))
 	e.t.Cleanup(hs.Close)

@@ -27,6 +27,7 @@ var funcs = template.FuncMap{
 	"pad":      func(depth int) template.CSS { return template.CSS(fmt.Sprintf("padding-left: %drem", depth+1)) },
 	"result":   resultClass,
 	"kindverb": kindVerb,
+	"list":     func(v ...string) []string { return v },
 	"dict": func(kvs ...any) map[string]any {
 		m := make(map[string]any, len(kvs)/2)
 		for i := 0; i+1 < len(kvs); i += 2 {

@@ -51,8 +51,7 @@ func (f *fixture) another(t *testing.T, opts Options) *fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	c, err := New(st, func(login string) []string { return []string{login, "acme"} },
-		slog.New(slog.NewTextHandler(io.Discard, nil)), opts)
+	c, err := New(st, "acme", slog.New(slog.NewTextHandler(io.Discard, nil)), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +80,7 @@ func setupFixture(t *testing.T, opts Options) *fixture {
 		{ID: store.NewID(), Org: "acme", Project: "web", Name: "dev", DEK: []byte{1}},
 		{ID: store.NewID(), Org: "other", Project: "secret", Name: "prod", DEK: []byte{1}},
 	} {
-		if err := st.CreateStack(ctx, s, nil); err != nil {
+		if err := st.CreateStack(ctx, s, nil, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -105,8 +104,7 @@ func setupFixture(t *testing.T, opts Options) *fixture {
 		t.Fatal(err)
 	}
 
-	orgs := func(login string) []string { return []string{login, "acme"} }
-	c, err := New(st, orgs, slog.New(slog.NewTextHandler(io.Discard, nil)), opts)
+	c, err := New(st, "acme", slog.New(slog.NewTextHandler(io.Discard, nil)), opts)
 	if err != nil {
 		t.Fatal(err)
 	}

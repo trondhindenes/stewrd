@@ -25,7 +25,9 @@ const (
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
-func crc(b []byte) *wrapperspb.Int64Value { return wrapperspb.Int64(int64(crc32.Checksum(b, castagnoli))) }
+func crc(b []byte) *wrapperspb.Int64Value {
+	return wrapperspb.Int64(int64(crc32.Checksum(b, castagnoli)))
+}
 
 // gcpKMS is a key service: Cloud KMS holds the master key and wraps/unwraps data keys; stewrd
 // never sees the master key. Needs roles/cloudkms.cryptoKeyEncrypterDecrypter on the key.
