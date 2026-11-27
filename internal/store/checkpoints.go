@@ -153,3 +153,60 @@ func (s *Store) collect(ctx context.Context, keys []string) error {
 	}
 	return firstErr
 }
+
+// ErrHashMismatch means applying a checkpoint delta didn't produce the text the CLI expected.
+var ErrHashMismatch = errors.New("checkpoint hash mismatch")
+
+// SaveCheckpointVerbatim records the operation's latest checkpoint exactly as the CLI sent it,
+// with the CLI's sequence number (the base for later deltas).
+func (s *Store) SaveCheckpointVerbatim(ctx context.Context, u *Update, raw []byte, seq int) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO checkpoint_drafts(update_id, deployment, updated, seq)
+		VALUES($1,$2,$3,$4)
+		ON CONFLICT(update_id) DO UPDATE SET deployment=excluded.deployment, updated=excluded.updated, seq=excluded.seq`,
+		u.ID, raw, time.Now().Unix(), seq)
+	return err
+}
+
+// ApplyCheckpointDelta applies a delta to the operation's last saved checkpoint text. apply
+// computes the new text from the base; the result must hash (SHA-256, hex) to hash. A request
+// whose sequence number was already applied is accepted if the saved text already has that hash
+// (a retry), and rejected otherwise. Errors: ErrNotFound (no base yet), ErrHashMismatch, and
+// ErrConflict (out of sequence).
+func (s *Store) ApplyCheckpointDelta(ctx context.Context, u *Update, seq int, hash string,
+	apply func(base []byte) ([]byte, error),
+) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var base []byte
+	var baseSeq int
+	err = tx.QueryRowContext(ctx, `SELECT deployment, seq FROM checkpoint_drafts WHERE update_id=$1 FOR UPDATE`, u.ID).
+		Scan(&base, &baseSeq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	sumHex := func(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
+	if seq <= baseSeq {
+		if sumHex(base) == hash {
+			return nil // already applied
+		}
+		return ErrConflict
+	}
+	next, err := apply(base)
+	if err != nil {
+		return err
+	}
+	if sumHex(next) != hash {
+		return ErrHashMismatch
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE checkpoint_drafts SET deployment=$1, seq=$2, updated=$3 WHERE update_id=$4`,
+		next, seq, time.Now().Unix(), u.ID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

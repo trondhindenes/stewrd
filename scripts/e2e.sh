@@ -44,7 +44,8 @@ export STEWRD_DATABASE_URL="postgres://stewrd:stewrd@127.0.0.1:$PG_PORT/$DB?sslm
 export STEWRD_CHECKPOINT_STORE="gs://stewrd-dev/$DB/" STEWRD_DATA_DIR=$WORK/data
 
 start_server() {
-  STEWRD_BOOTSTRAP_TOKEN=$TOKEN STEWRD_USER=tester STEWRD_ORG=acme STEWRD_DRAIN_DELAY=0s \
+  # A tiny delta cutoff so even these small stacks exercise delta checkpoints.
+  STEWRD_BOOTSTRAP_TOKEN=$TOKEN STEWRD_USER=tester STEWRD_ORG=acme STEWRD_DRAIN_DELAY=0s STEWRD_DELTA_CUTOFF_BYTES=1 \
     "$WORK/stewrd" serve -addr "127.0.0.1:$PORT" >>"$WORK/server.log" 2>&1 &
   SERVER_PID=$!
   for _ in $(seq 50); do curl -sf "$URL/api/capabilities" >/dev/null && break; sleep 0.1; done
@@ -188,6 +189,13 @@ pulumi stack rm --yes >/dev/null && pass "stack rm" || fail "stack rm"
 step "auth"
 code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: token wrong' "$URL/api/user")
 [ "$code" = 401 ] && pass "bad token -> 401" || fail "bad token got $code"
+
+step "checkpoint protocol"
+grep -q 'path=/api/stacks/acme/demo/[a-z]*/update/[^ ]*/checkpointdelta[^ ]* query="" status=204' "$WORK/server.log" \
+  && pass "the CLI sent delta checkpoints" || fail "no delta checkpoints were used"
+if grep -q 'checkpointdelta.*status=4' "$WORK/server.log"; then fail "deltas were rejected"; else pass "no delta was rejected"; fi
+grep -q 'path=/api/stacks/acme/demo/[a-z]*/batch-encrypt' "$WORK/server.log" \
+  && pass "the CLI used batch encryption" || pass "batch encryption not needed by this run"
 
 step "unhandled routes the CLI called"
 grep 'unhandled route' "$WORK/server.log" | sed -E 's/.*method=([A-Z]+) path=([^ ]+).*/  \1 \2/' | sort -u || true

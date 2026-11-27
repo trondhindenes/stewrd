@@ -24,10 +24,10 @@ import (
 
 // ---- identity ----
 
-// We advertise no optional capabilities, so the CLI uses its simplest code paths: full
-// checkpoints, no journaling, no delta checkpoints, no batch encryption, no begin-update.
+// capabilities advertises delta checkpoints and batch encryption (see delta.go). Everything else
+// (journaling, begin-update, ...) is left out, so the CLI uses its plain code paths for those.
 func (s *Server) capabilities(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, apitype.CapabilitiesResponse{Capabilities: []apitype.APICapabilityConfig{}})
+	writeJSON(w, http.StatusOK, apitype.CapabilitiesResponse{Capabilities: s.capabilityList()})
 }
 
 func (s *Server) cliVersion(w http.ResponseWriter, _ *http.Request) {

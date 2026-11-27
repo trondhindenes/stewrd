@@ -38,6 +38,11 @@ type Config struct {
 	KeyCacheTTL time.Duration
 	// AuditStream, if set, also receives every audit entry as a JSON line.
 	AuditStream io.Writer
+	// DisableCapabilities stops advertising delta checkpoints and batch encryption, so the CLI
+	// uses its simplest protocol (for benchmarks and troubleshooting).
+	DisableCapabilities bool
+	// DeltaCutoffBytes: the CLI sends deltas only for checkpoints at least this large. Default 64 KiB.
+	DeltaCutoffBytes int
 }
 
 type Server struct {
@@ -62,6 +67,9 @@ func New(cfg Config, st *store.Store, kr *keys.Keyring, log *slog.Logger) *Serve
 	}
 	if cfg.KeyCacheTTL == 0 {
 		cfg.KeyCacheTTL = time.Hour
+	}
+	if cfg.DeltaCutoffBytes == 0 {
+		cfg.DeltaCutoffBytes = 64 << 10
 	}
 	return &Server{cfg: cfg, store: st, keys: kr, log: log, dekCache: map[string]cachedCipher{},
 		audit: &auditStream{w: cfg.AuditStream}}
@@ -161,6 +169,8 @@ func (s *Server) apiHandler() http.Handler {
 	mux.HandleFunc("POST "+updatePath, s.audited("operation.start", s.stack(access.Preview, s.startUpdate)))
 	mux.HandleFunc("POST "+updatePath+"/cancel", s.audited("operation.cancel", s.stack(access.ChangeStack, s.cancelUpdate)))
 	mux.HandleFunc("PATCH "+updatePath+"/checkpoint", s.lease(s.patchCheckpoint))
+	mux.HandleFunc("PATCH "+updatePath+"/checkpointverbatim", s.lease(s.patchCheckpointVerbatim))
+	mux.HandleFunc("PATCH "+updatePath+"/checkpointdelta", s.lease(s.patchCheckpointDelta))
 	mux.HandleFunc("POST "+updatePath+"/events", s.lease(s.postEvent))
 	mux.HandleFunc("POST "+updatePath+"/events/batch", s.lease(s.postEventBatch))
 	mux.HandleFunc("POST "+updatePath+"/renew_lease", s.lease(s.renewLease))
@@ -195,7 +205,7 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 		rec := &statusRecorder{ResponseWriter: w, status: 200}
 		next.ServeHTTP(rec, r)
 		s.log.Info("request", "method", r.Method, "path", r.URL.Path, "query", r.URL.RawQuery,
-			"status", rec.status, "dur", time.Since(start).Round(time.Microsecond))
+			"status", rec.status, "bytes", r.ContentLength, "dur", time.Since(start).Round(time.Microsecond))
 	})
 }
 

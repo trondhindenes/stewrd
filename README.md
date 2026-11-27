@@ -86,6 +86,8 @@ Tokens are stored as SHA-256 hashes.
 | `STEWRD_OIDC_GROUP_PREFIX` | — | only groups with this prefix become teams (prefix removed) |
 | `STEWRD_OIDC_ADMIN_GROUP` | — | members of this group are org admins, everyone else members |
 | `STEWRD_OIDC_KEEP_TEAMS` | `false` | `true`: don't create teams for groups; ignore groups without a team |
+| `STEWRD_DELTA_CUTOFF_BYTES` / `-delta-cutoff-bytes` | `65536` | the CLI sends checkpoint deltas instead of the full state only for states at least this large |
+| `STEWRD_DISABLE_CAPABILITIES` / `-disable-capabilities` | `false` | `true`: don't offer delta checkpoints or batch encryption, so the CLI sends full checkpoints (for benchmarks and troubleshooting) |
 | `STEWRD_DRAIN_DELAY` / `-drain-delay` | `5s` | on SIGTERM, how long `/readyz` fails before the server stops accepting connections |
 | `STEWRD_PREVIEW_EVENT_RETENTION` / `-preview-event-retention` | `30d` | how long previews' step-by-step timelines are kept (`0` = forever) |
 | `STEWRD_UPDATE_EVENT_RETENTION` / `-update-event-retention` | `0` (forever) | the same for updates, refreshes, destroys and imports |
@@ -296,8 +298,22 @@ It was last run green against pulumi CLI v3.274.1.
 
 ## How it works
 
-- `GET /api/capabilities` returns an empty list, so the CLI uses its simplest code paths: full
-  checkpoint `PATCH`es, no journaling, no delta checkpoints, no batch encryption, no begin-update.
+- `GET /api/capabilities` offers two capabilities: delta checkpoints (`delta-checkpoint-uploads-v2`)
+  and batch encryption (`batch-encrypt`). Everything else (journaling, begin-update, …) is left out,
+  so the CLI uses its plain code paths for those.
+- Delta checkpoints: for a small state, or when it has no base yet, the CLI sends the full text
+  (`PATCH …/checkpointverbatim`). Otherwise it sends only text edits against the previous text, with
+  the SHA-256 of the result (`PATCH …/checkpointdelta`). stewrd applies the edits to the text it
+  saved last and checks the hash. It answers 409 on a mismatch, or when there is no base, and the
+  CLI then falls back to a full checkpoint. Each request carries a sequence number: a retry of a
+  delta that was already applied is accepted, and an out-of-order one is rejected. Run
+  `scripts/bench-checkpoints.sh` to compare uploads with and without deltas. One local run
+  (2,000 `random` resources, then an update changing every 10th one, all on one laptop):
+
+  | | checkpoint requests | uploaded (gzipped) | create | update |
+  |---|---|---|---|---|
+  | full checkpoints only | 4,806 | 982 MiB | 1,068 s | 143 s |
+  | with delta checkpoints | 4,806 | 95 MiB | 190 s | 68 s |
 - Request and response types come from `github.com/pulumi/pulumi/sdk/v3/go/common/apitype`, so the
   wire shapes match the CLI exactly.
 - Update lifecycle: `POST …/{update|preview|refresh|destroy}` creates the update, and
@@ -320,8 +336,11 @@ It was last run green against pulumi CLI v3.274.1.
 - SCIM provisioning (SSO changes apply at the next sign-in).
 - `pulumi logs`, Deployments, ESC environments, policy packs, service-backed stack
   config (`PUT …/config`), webhooks, and the registry.
-- Journaling and delta checkpoints are not supported. Batch encrypt isn't advertised either, but
-  both batch endpoints are implemented, and the CLI calls `batch-decrypt` regardless.
+- Journaling (`journalentries`) is not supported, by decision (TH-482). With journaling, the CLI
+  sends engine-level journal entries, and the server must replay them into a state (operations,
+  pending replacements, refresh semantics). That means reimplementing part of the Pulumi engine and
+  keeping it in step with every CLI release. Delta checkpoints already cut the upload volume. Revisit
+  this if stacks with tens of thousands of resources become common.
 - No TLS: put it behind a reverse proxy.
 - The API is private and unversioned on Pulumi's side, and new CLI versions may call new routes.
   Pin the CLI version and re-run `scripts/e2e.sh` when upgrading.

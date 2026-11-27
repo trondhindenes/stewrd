@@ -121,6 +121,11 @@ func serve(args []string) error {
 	sessionTTL := fs.Duration("session-ttl", envDuration("STEWRD_SESSION_TTL", 8*time.Hour), "console session lifetime")
 	tokenLogin := fs.Bool("console-token-login", env("STEWRD_CONSOLE_TOKEN_LOGIN", "true") != "false",
 		"allow signing in to the console with an access token (turn off when SSO is set up)")
+	noCaps := fs.Bool("disable-capabilities", os.Getenv("STEWRD_DISABLE_CAPABILITIES") == "true",
+		"don't offer delta checkpoints or batch encryption to the CLI")
+	deltaCutoffDefault, _ := strconv.Atoi(env("STEWRD_DELTA_CUTOFF_BYTES", "65536"))
+	deltaCutoff := fs.Int("delta-cutoff-bytes", deltaCutoffDefault,
+		"the CLI sends checkpoint deltas only for states at least this large")
 	auditStdout := fs.Bool("audit-stdout", os.Getenv("STEWRD_AUDIT_STDOUT") == "true",
 		"also write every audit entry to stdout as a JSON line (for a log collector or SIEM)")
 	_ = fs.Parse(args)
@@ -182,7 +187,7 @@ func serve(args []string) error {
 	}
 	go maintain(st, retention, log)
 
-	cfg := server.Config{Org: *org}
+	cfg := server.Config{Org: *org, DisableCapabilities: *noCaps, DeltaCutoffBytes: *deltaCutoff}
 	if *auditStdout {
 		cfg.AuditStream = os.Stdout // request logs go to stderr, so stdout is only audit entries
 	}
