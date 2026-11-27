@@ -1,0 +1,37 @@
+{{define "content"}}
+{{template "settingstabs" .}}
+<section class="panel">
+  <form method="get" class="filters">
+    <input name="actor" value="{{.Filter.Get "actor"}}" placeholder="actor" aria-label="Actor">
+    <input name="action" value="{{.Filter.Get "action"}}" placeholder="action, e.g. stack. or secrets.decrypt" aria-label="Action" size="30">
+    <input name="target" value="{{.Filter.Get "target"}}" placeholder="target, e.g. acme/web/dev" aria-label="Target">
+    <select name="result" aria-label="Result">
+      <option value="">any result</option>
+      {{range $r := list "ok" "denied" "failed"}}<option value="{{$r}}" {{if eq $r ($.Filter.Get "result")}}selected{{end}}>{{$r}}</option>{{end}}
+    </select>
+    <input name="since" type="date" value="{{.Filter.Get "since"}}" aria-label="From">
+    <input name="until" type="date" value="{{.Filter.Get "until"}}" aria-label="Until">
+    <button type="submit">Filter</button>
+    <a href="/settings/audit/export?{{.Query}}">Export as JSON lines</a>
+  </form>
+</section>
+{{if .Entries}}
+<table class="grid audit">
+  <thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Result</th><th>From</th><th>Details</th></tr></thead>
+  <tbody>
+  {{range .Entries}}
+  <tr>
+    <td title="{{abstime .Time}}">{{abstime .Time}}</td>
+    <td>{{if .Actor}}<span class="strong">{{.Actor}}</span>{{if ne .ActorKind "user"}} <span class="muted">({{.ActorKind}})</span>{{end}}{{else}}<span class="muted">anonymous</span>{{end}}</td>
+    <td><code>{{.Action}}</code></td>
+    <td>{{.Target}}</td>
+    <td><span class="badge {{if eq .Result "ok"}}ok{{else if eq .Result "denied"}}warn{{else}}bad{{end}}">{{.Result}}</span></td>
+    <td class="muted">{{.Via}}{{with .IP}} · {{.}}{{end}}</td>
+    <td class="details"><code>{{.DetailsText}}</code></td>
+  </tr>
+  {{end}}
+  </tbody>
+</table>
+{{with .Older}}<p><a href="/settings/audit?{{$.Query}}&before={{.}}">Older entries →</a></p>{{end}}
+{{else}}<section class="empty"><p>No matching entries.</p></section>{{end}}
+{{end}}

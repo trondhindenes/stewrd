@@ -17,7 +17,8 @@
 <div class="pagehead"><div><h1>Settings</h1><p class="muted">Organization <b>{{.Viewer.Org}}</b></p></div></div>
 <nav class="tabs" aria-label="Settings">
   {{if .Viewer.IsAdmin}}<a href="/settings/members" {{if eq .Tab "members"}}aria-current="page"{{end}}>Members</a>
-  <a href="/settings/teams" {{if eq .Tab "teams"}}aria-current="page"{{end}}>Teams</a>{{end}}
+  <a href="/settings/teams" {{if eq .Tab "teams"}}aria-current="page"{{end}}>Teams</a>
+  <a href="/settings/audit" {{if eq .Tab "audit"}}aria-current="page"{{end}}>Audit log</a>{{end}}
   <a href="/settings/tokens" {{if eq .Tab "tokens"}}aria-current="page"{{end}}>Tokens</a>
 </nav>
 {{with .Flash}}<p class="flash" role="status">{{.}}</p>{{end}}

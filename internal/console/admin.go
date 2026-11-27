@@ -58,6 +58,7 @@ func (c *Console) addMember(w http.ResponseWriter, r *http.Request, v viewer) {
 		c.serverError(w, err)
 		return
 	}
+	c.audit(r, v, "member.add", login, map[string]any{"role": string(role)})
 	back(w, r, "/settings/members", "Added "+login+".")
 }
 
@@ -77,6 +78,7 @@ func (c *Console) updateMember(w http.ResponseWriter, r *http.Request, v viewer)
 			c.notFoundOrError(w, r, err)
 			return
 		}
+		c.audit(r, v, "member.role", login, map[string]any{"role": string(role)})
 	}
 	if dis := r.FormValue("disabled"); dis != "" {
 		if login == v.Login {
@@ -87,6 +89,11 @@ func (c *Console) updateMember(w http.ResponseWriter, r *http.Request, v viewer)
 			c.notFoundOrError(w, r, err)
 			return
 		}
+		action := "member.enable"
+		if dis == "true" {
+			action = "member.disable"
+		}
+		c.audit(r, v, action, login, nil)
 	}
 	back(w, r, "/settings/members", "Updated "+login+".")
 }
@@ -101,6 +108,7 @@ func (c *Console) setDefaultAccess(w http.ResponseWriter, r *http.Request, v vie
 		c.serverError(w, err)
 		return
 	}
+	c.audit(r, v, "org.default-access", c.org, map[string]any{"level": l.String()})
 	back(w, r, "/settings/members", "Default access level is now "+l.String()+".")
 }
 
@@ -140,6 +148,7 @@ func (c *Console) createTeam(w http.ResponseWriter, r *http.Request, v viewer) {
 		c.serverError(w, err)
 		return
 	}
+	c.audit(r, v, "team.create", name, nil)
 	back(w, r, "/settings/teams", "Created team "+name+".")
 }
 
@@ -153,6 +162,7 @@ func (c *Console) addTeamMember(w http.ResponseWriter, r *http.Request, v viewer
 		c.serverError(w, err)
 		return
 	}
+	c.audit(r, v, "team.member-add", team, map[string]any{"login": login})
 	back(w, r, "/settings/teams", "")
 }
 
@@ -161,6 +171,7 @@ func (c *Console) removeTeamMember(w http.ResponseWriter, r *http.Request, v vie
 		c.serverError(w, err)
 		return
 	}
+	c.audit(r, v, "team.member-remove", r.PathValue("team"), map[string]any{"login": r.PathValue("login")})
 	back(w, r, "/settings/teams", "")
 }
 
@@ -169,6 +180,7 @@ func (c *Console) deleteTeam(w http.ResponseWriter, r *http.Request, v viewer) {
 		c.serverError(w, err)
 		return
 	}
+	c.audit(r, v, "team.delete", r.PathValue("team"), nil)
 	back(w, r, "/settings/teams", "Deleted team "+r.PathValue("team")+".")
 }
 
@@ -221,5 +233,7 @@ func (c *Console) setAccess(w http.ResponseWriter, r *http.Request, v viewer, st
 		c.serverError(w, err)
 		return
 	}
+	c.audit(r, v, "stack.access", strings.TrimPrefix(st.Path, "/"),
+		map[string]any{"kind": string(kind), "name": name, "level": level.String()})
 	back(w, r, page, "")
 }

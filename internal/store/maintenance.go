@@ -14,6 +14,8 @@ import (
 type Retention struct {
 	Previews time.Duration
 	Updates  time.Duration // every non-preview operation: update, refresh, destroy, import
+	// Audit is how long audit log entries are kept. Zero keeps them forever.
+	Audit time.Duration
 }
 
 // maintenanceLock is the advisory lock key that keeps maintenance to one app server at a time.
@@ -46,6 +48,11 @@ func (s *Store) Maintain(ctx context.Context, now time.Time, r Retention) error 
 	}
 	if r.Updates > 0 {
 		if err := s.expireEvents(ctx, `kind <> 'preview'`, now.Add(-r.Updates)); err != nil {
+			return err
+		}
+	}
+	if r.Audit > 0 {
+		if err := s.expireAudit(ctx, now.Add(-r.Audit)); err != nil {
 			return err
 		}
 	}

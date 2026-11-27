@@ -114,6 +114,10 @@ func serve(args []string) error {
 		"how long previews' step-by-step events are kept (e.g. 30d, 72h; 0 = forever)")
 	updateRetention := fs.String("update-event-retention", env("STEWRD_UPDATE_EVENT_RETENTION", "0"),
 		"how long other operations' step-by-step events are kept (0 = forever)")
+	auditRetention := fs.String("audit-retention", env("STEWRD_AUDIT_RETENTION", "0"),
+		"how long audit log entries are kept (e.g. 400d; 0 = forever)")
+	auditStdout := fs.Bool("audit-stdout", os.Getenv("STEWRD_AUDIT_STDOUT") == "true",
+		"also write every audit entry to stdout as a JSON line (for a log collector or SIEM)")
 	_ = fs.Parse(args)
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -168,13 +172,20 @@ func serve(args []string) error {
 	if retention.Updates, err = parseDays(*updateRetention); err != nil {
 		return fmt.Errorf("update event retention: %w", err)
 	}
+	if retention.Audit, err = parseDays(*auditRetention); err != nil {
+		return fmt.Errorf("audit retention: %w", err)
+	}
 	go maintain(st, retention, log)
 
-	srv := server.New(server.Config{Org: *org}, st, kr, log)
+	cfg := server.Config{Org: *org}
+	if *auditStdout {
+		cfg.AuditStream = os.Stdout // request logs go to stderr, so stdout is only audit entries
+	}
+	srv := server.New(cfg, st, kr, log)
 	var consoleHandler http.Handler
 	var con *console.Console
 	if !*noConsole {
-		var copts console.Options
+		copts := console.Options{Audit: srv.WriteAudit}
 		if kr.IsLocal() {
 			copts.Warning = "The master key protecting every secret is stored in a local file on the server. " +
 				"Back it up, or move it to a key service (see the README)."
@@ -235,6 +246,7 @@ func token(args []string) error {
 	if err != nil {
 		return err
 	}
+	auditCLI(st, "token.create", "personal:"+*user, "ok", map[string]any{"kind": "personal", "name": *name})
 	fmt.Println(tok)
 	return nil
 }
@@ -330,6 +342,11 @@ func keysCmd(args []string) error {
 	}
 	defer st.Close()
 	moved, err := server.RewrapDataKeys(ctx, st, kr, log)
+	result := "ok"
+	if err != nil {
+		result = "failed"
+	}
+	auditCLI(st, "keys.rewrap", kr.Active().ID(), result, map[string]any{"moved": moved})
 	if err != nil {
 		return fmt.Errorf("after moving %d keys: %w", moved, err)
 	}
@@ -368,6 +385,21 @@ func usersCmd(args []string) error {
 			return err
 		}
 	}
+	auditCLI(st, "member.set", *login, "ok", map[string]any{"role": string(r), "disabled": *disabled})
 	fmt.Printf("%s is now %s\n", *login, r)
 	return nil
+}
+
+// auditCLI records something done with a command-line tool. The actor is the operating-system
+// user running it, since these tools work directly against the database.
+func auditCLI(st *store.Store, action, target, result string, details map[string]any) {
+	actor := os.Getenv("USER")
+	if actor == "" {
+		actor = "unknown"
+	}
+	e := &store.AuditEntry{ActorKind: "operator", Actor: actor, Via: "cli", Action: action, Target: target,
+		Result: result, Details: details}
+	if err := st.AppendAudit(context.Background(), e); err != nil {
+		fmt.Fprintln(os.Stderr, "warning: could not record audit entry:", err)
+	}
 }

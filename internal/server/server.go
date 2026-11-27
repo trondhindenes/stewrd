@@ -36,6 +36,8 @@ type Config struct {
 	// KeyCacheTTL is how long an unwrapped data key is used before it's unwrapped again.
 	// Default 1h.
 	KeyCacheTTL time.Duration
+	// AuditStream, if set, also receives every audit entry as a JSON line.
+	AuditStream io.Writer
 }
 
 type Server struct {
@@ -48,6 +50,7 @@ type Server struct {
 	dekCache map[string]cachedCipher
 
 	draining atomic.Bool
+	audit    *auditStream
 }
 
 func New(cfg Config, st *store.Store, kr *keys.Keyring, log *slog.Logger) *Server {
@@ -60,7 +63,8 @@ func New(cfg Config, st *store.Store, kr *keys.Keyring, log *slog.Logger) *Serve
 	if cfg.KeyCacheTTL == 0 {
 		cfg.KeyCacheTTL = time.Hour
 	}
-	return &Server{cfg: cfg, store: st, keys: kr, log: log, dekCache: map[string]cachedCipher{}}
+	return &Server{cfg: cfg, store: st, keys: kr, log: log, dekCache: map[string]cachedCipher{},
+		audit: &auditStream{w: cfg.AuditStream}}
 }
 
 const stackPath = "/api/stacks/{org}/{project}/{stack}"
@@ -125,15 +129,15 @@ func (s *Server) apiHandler() http.Handler {
 
 	// Projects & stacks.
 	mux.HandleFunc("HEAD /api/stacks/{org}/{project}", s.user(s.projectExists))
-	mux.HandleFunc("POST /api/stacks/{org}/{project}", s.user(s.createStack))
+	mux.HandleFunc("POST /api/stacks/{org}/{project}", s.audited("stack.create", s.user(s.createStack)))
 	// Every stack route names the action it performs; see access.Needs for the level each needs.
 	mux.HandleFunc("GET "+stackPath, s.stack(access.ViewStack, s.getStack))
-	mux.HandleFunc("DELETE "+stackPath, s.stack(access.Delete, s.deleteStack))
-	mux.HandleFunc("POST "+stackPath+"/rename", s.stack(access.Rename, s.renameStack))
-	mux.HandleFunc("PATCH "+stackPath+"/tags", s.stack(access.EditTags, s.updateTags))
+	mux.HandleFunc("DELETE "+stackPath, s.audited("stack.delete", s.stack(access.Delete, s.deleteStack)))
+	mux.HandleFunc("POST "+stackPath+"/rename", s.audited("stack.rename", s.stack(access.Rename, s.renameStack)))
+	mux.HandleFunc("PATCH "+stackPath+"/tags", s.audited("stack.tags", s.stack(access.EditTags, s.updateTags)))
 	mux.HandleFunc("GET "+stackPath+"/export", s.stack(access.ReadState, s.exportStack))
 	mux.HandleFunc("GET "+stackPath+"/export/{version}", s.stack(access.ReadState, s.exportStack))
-	mux.HandleFunc("POST "+stackPath+"/import", s.stack(access.ChangeStack, s.importStack))
+	mux.HandleFunc("POST "+stackPath+"/import", s.audited("stack.import", s.stack(access.ChangeStack, s.importStack)))
 	mux.HandleFunc("GET "+stackPath+"/outputs", s.stack(access.ReadState, s.stackOutputs))
 	mux.HandleFunc("GET "+stackPath+"/updates", s.stack(access.ViewStack, s.history))
 	mux.HandleFunc("GET "+stackPath+"/updates/latest", s.stack(access.ViewStack, s.latestUpdate))
@@ -141,9 +145,9 @@ func (s *Server) apiHandler() http.Handler {
 
 	// Managed secrets. Read access is enough to decrypt (ADR 0005).
 	mux.HandleFunc("POST "+stackPath+"/encrypt", s.stack(access.Encrypt, s.encrypt))
-	mux.HandleFunc("POST "+stackPath+"/decrypt", s.stack(access.Decrypt, s.decrypt))
+	mux.HandleFunc("POST "+stackPath+"/decrypt", s.audited("secrets.decrypt", s.stack(access.Decrypt, s.decrypt)))
 	mux.HandleFunc("POST "+stackPath+"/batch-encrypt", s.stack(access.Encrypt, s.batchEncrypt))
-	mux.HandleFunc("POST "+stackPath+"/batch-decrypt", s.stack(access.Decrypt, s.batchDecrypt))
+	mux.HandleFunc("POST "+stackPath+"/batch-decrypt", s.audited("secrets.batch-decrypt", s.stack(access.Decrypt, s.batchDecrypt)))
 	mux.HandleFunc("POST "+stackPath+"/decrypt/log-decryption", s.stack(access.Decrypt, noContent))
 	mux.HandleFunc("POST "+stackPath+"/decrypt/log-batch-decryption", s.stack(access.Decrypt, noContent))
 
@@ -154,13 +158,13 @@ func (s *Server) apiHandler() http.Handler {
 		mux.HandleFunc("POST "+stackPath+"/"+kind, s.stack(access.ChangeStack, s.createUpdate(kind)))
 	}
 	mux.HandleFunc("GET "+updatePath, s.stack(access.ViewStack, s.getUpdateStatus))
-	mux.HandleFunc("POST "+updatePath, s.stack(access.Preview, s.startUpdate))
-	mux.HandleFunc("POST "+updatePath+"/cancel", s.stack(access.ChangeStack, s.cancelUpdate))
+	mux.HandleFunc("POST "+updatePath, s.audited("operation.start", s.stack(access.Preview, s.startUpdate)))
+	mux.HandleFunc("POST "+updatePath+"/cancel", s.audited("operation.cancel", s.stack(access.ChangeStack, s.cancelUpdate)))
 	mux.HandleFunc("PATCH "+updatePath+"/checkpoint", s.lease(s.patchCheckpoint))
 	mux.HandleFunc("POST "+updatePath+"/events", s.lease(s.postEvent))
 	mux.HandleFunc("POST "+updatePath+"/events/batch", s.lease(s.postEventBatch))
 	mux.HandleFunc("POST "+updatePath+"/renew_lease", s.lease(s.renewLease))
-	mux.HandleFunc("POST "+updatePath+"/complete", s.lease(s.completeUpdate))
+	mux.HandleFunc("POST "+updatePath+"/complete", s.audited("operation.complete", s.lease(s.completeUpdate)))
 
 	s.tokenRoutes(mux)
 
@@ -296,6 +300,7 @@ func (s *Server) user(h http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "Unauthorized: No credentials provided or are invalid.")
 			return
 		}
+		auditActor(r, p)
 		if org := r.PathValue("org"); org != "" && org != s.cfg.Org {
 			writeError(w, http.StatusNotFound, fmt.Sprintf("Organization '%s' not found", org))
 			return
@@ -328,6 +333,7 @@ func (s *Server) stack(action access.Action, h http.HandlerFunc) http.HandlerFun
 			return
 		}
 		if level == access.None {
+			auditDenied(r)
 			notFound()
 			return
 		}
@@ -414,6 +420,14 @@ func (s *Server) lease(h http.HandlerFunc) http.HandlerFunc {
 		if u.LeaseExpires < time.Now().Unix() {
 			writeError(w, http.StatusUnauthorized, "Unauthorized: update lease expired")
 			return
+		}
+		if rec := auditFrom(r.Context()); rec != nil {
+			// Lease calls carry no user; attribute them to whoever started the operation.
+			if kind, who, err := s.store.OperationStarter(r.Context(), u.ID); err == nil && who != "" {
+				rec.entry.ActorKind, rec.entry.Actor = kind, who
+			}
+			auditDetail(r, "operation", u.ID)
+			auditDetail(r, "kind", u.Kind)
 		}
 		ctx := context.WithValue(r.Context(), stackKey, st)
 		ctx = context.WithValue(ctx, updateKey, u)

@@ -5,6 +5,7 @@
 package console
 
 import (
+	"context"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -40,11 +41,11 @@ const (
 )
 
 type Console struct {
-	store   *store.Store
-	org     string // the installation's org
-	log     *slog.Logger
-	pages   map[string]*template.Template
-	opts    Options
+	store *store.Store
+	org   string // the installation's org
+	log   *slog.Logger
+	pages map[string]*template.Template
+	opts  Options
 
 	shutdownOnce sync.Once
 	shutdown     chan struct{}
@@ -58,6 +59,9 @@ type Options struct {
 	// Warning, if set, is shown as a banner on every page to signed-in users (e.g. "the master key
 	// is in a local file").
 	Warning string
+	// Audit records an audit entry. Default: store it. The server passes its own, which also
+	// streams entries.
+	Audit func(context.Context, *store.AuditEntry)
 }
 
 func New(st *store.Store, org string, log *slog.Logger, opts ...Options) (*Console, error) {
@@ -69,8 +73,15 @@ func New(st *store.Store, org string, log *slog.Logger, opts ...Options) (*Conso
 	if c.opts.LiveFallbackPoll <= 0 {
 		c.opts.LiveFallbackPoll = 5 * time.Second
 	}
+	if c.opts.Audit == nil {
+		c.opts.Audit = func(ctx context.Context, e *store.AuditEntry) {
+			if err := st.AppendAudit(ctx, e); err != nil {
+				log.Error("AUDIT: could not record entry", "err", err, "action", e.Action)
+			}
+		}
+	}
 	for _, page := range []string{"login", "stacks", "overview", "resources", "updates", "update",
-		"members", "teams", "access", "tokens"} {
+		"members", "teams", "access", "tokens", "audit"} {
 		t, err := template.New("layout.html").Funcs(funcs).ParseFS(templateFS,
 			"templates/layout.html", "templates/partials.html", "templates/"+page+".html")
 		if err != nil {
@@ -115,6 +126,8 @@ func (c *Console) Handler() http.Handler {
 	mux.HandleFunc("POST /settings/tokens", c.auth(c.createToken))
 	mux.HandleFunc("POST /settings/tokens/{id}/revoke", c.auth(c.revokeToken))
 	mux.HandleFunc("POST /settings/token-lifetime", c.auth(c.admin(c.setTokenLifetime)))
+	mux.HandleFunc("GET /settings/audit", c.auth(c.admin(c.auditPage)))
+	mux.HandleFunc("GET /settings/audit/export", c.auth(c.admin(c.auditExport)))
 	mux.HandleFunc("GET /settings/teams", c.auth(c.admin(c.teamsPage)))
 	mux.HandleFunc("POST /settings/teams", c.auth(c.admin(c.createTeam)))
 	mux.HandleFunc("POST /settings/teams/{team}/members", c.auth(c.admin(c.addTeamMember)))
@@ -233,6 +246,7 @@ func (c *Console) login(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if tok == "" || err != nil {
+		c.record(r, &store.AuditEntry{ActorKind: "anonymous", Action: "console.sign-in", Result: "failed"})
 		c.render(w, http.StatusUnauthorized, "login", map[string]any{"Next": next, "Error": "That access token isn't valid."})
 		return
 	}
@@ -241,6 +255,8 @@ func (c *Console) login(w http.ResponseWriter, r *http.Request) {
 		c.serverError(w, err)
 		return
 	}
+	c.record(r, &store.AuditEntry{ActorKind: "user", Actor: login, TokenID: t.ID, Action: "console.sign-in",
+		Result: "ok"})
 	http.SetCookie(w, &http.Cookie{
 		Name: cookieName, Value: sid, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode,
 		Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https", MaxAge: int(sessionTTL.Seconds()),

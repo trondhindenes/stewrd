@@ -124,6 +124,8 @@ func (c *Console) createToken(w http.ResponseWriter, r *http.Request, v viewer) 
 		c.serverError(w, err)
 		return
 	}
+	c.audit(r, v, "token.create", string(kind)+":"+owner,
+		map[string]any{"kind": string(kind), "token": t.ID, "name": t.Name, "level": t.Level.String()})
 	w.Header().Set("Cache-Control", "no-store") // the response contains the secret
 	c.renderTokens(w, r, v, http.StatusOK, map[string]any{"NewToken": value, "NewTokenName": t.Name})
 }
@@ -147,6 +149,7 @@ func (c *Console) revokeToken(w http.ResponseWriter, r *http.Request, v viewer) 
 		c.serverError(w, err)
 		return
 	}
+	c.audit(r, v, "token.revoke", string(kind)+":"+owner, map[string]any{"kind": string(kind), "token": r.PathValue("id")})
 	back(w, r, "/settings/tokens", "Token revoked. It stopped working immediately.")
 }
 
@@ -160,6 +163,7 @@ func (c *Console) setTokenLifetime(w http.ResponseWriter, r *http.Request, v vie
 		c.serverError(w, err)
 		return
 	}
+	c.audit(r, v, "org.token-lifetime", c.org, map[string]any{"days": days})
 	msg := "New tokens may now live at most " + strconv.Itoa(days) + " days."
 	if days == 0 {
 		msg = "New tokens may now live forever."

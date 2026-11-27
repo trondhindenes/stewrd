@@ -75,6 +75,8 @@ Tokens are stored as SHA-256 hashes.
 | `STEWRD_DATABASE_URL` / `-database` | — (required) | Postgres connection URL |
 | `STEWRD_CHECKPOINT_STORE` / `-checkpoints` | `<data>/checkpoints` | where checkpoint contents go: `gs://bucket/prefix/` (production) or `file:///path` (one server only) |
 | `STEWRD_KEEP_VERSIONS` / `-keep-versions` | `0` (all) | keep checkpoints for this many newest versions per stack |
+| `STEWRD_AUDIT_STDOUT` / `-audit-stdout` | `false` | also write every audit entry to stdout as a JSON line |
+| `STEWRD_AUDIT_RETENTION` / `-audit-retention` | `0` (forever) | how long audit log entries are kept, e.g. `400d` |
 | `STEWRD_DRAIN_DELAY` / `-drain-delay` | `5s` | on SIGTERM, how long `/readyz` fails before the server stops accepting connections |
 | `STEWRD_PREVIEW_EVENT_RETENTION` / `-preview-event-retention` | `30d` | how long previews' step-by-step timelines are kept (`0` = forever) |
 | `STEWRD_UPDATE_EVENT_RETENTION` / `-update-event-retention` | `0` (forever) | the same for updates, refreshes, destroys and imports |
@@ -165,6 +167,26 @@ to a stack on its **Access** tab, which the stack's own admins can use too. From
 `stewrd users set -login alice -role admin` creates or promotes a user, e.g. if no admin can sign
 in, and `stewrd token create -user bob` creates a member with a token.
 
+## Audit log
+
+Every change and every decryption is recorded: who (user, team or org token, or the operator for
+command-line tools), which token, from which IP, when, to what, and whether it was allowed. Denied
+attempts are recorded too. That covers:
+
+- stack create, delete, rename, tags and import; operations started, cancelled and completed;
+- `secrets.decrypt` and `secrets.batch-decrypt`, with the number of values;
+- members, roles, teams, stack access, the default access level, tokens and the token lifetime;
+- console sign-ins, successful or not;
+- `stewrd keys rewrap`, `users set` and `token create`.
+
+Completing an operation (which the CLI does with only its lease token) is attributed to whoever
+started it. Reads aren't recorded, and neither are the CLI's per-step checkpoints.
+
+Org admins browse and filter the log in the console (**Settings → Audit log**) and export it as JSON
+lines. For a SIEM, set `STEWRD_AUDIT_STDOUT=true` and collect stdout: it carries only audit entries,
+since request logs go to stderr. stewrd never edits or deletes entries, except through
+`STEWRD_AUDIT_RETENTION`.
+
 ## Web console
 
 The server also has a small read-only web console at its root URL (`http://localhost:8080/`).
@@ -232,7 +254,7 @@ It was last run green against pulumi CLI v3.274.1.
 
 ## Not implemented (prototype limits)
 
-- Single sign-on (tokens only, for now) and an audit log.
+- Single sign-on (tokens only, for now).
 - `pulumi logs`, Deployments, ESC environments, policy packs, service-backed stack
   config (`PUT …/config`), webhooks, and the registry.
 - Journaling and delta checkpoints are not supported. Batch encrypt isn't advertised either, but

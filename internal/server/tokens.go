@@ -60,14 +60,14 @@ func tokenInfo(t store.Token) TokenInfo {
 
 func (s *Server) tokenRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/user/tokens", s.user(s.personalOnly(s.listTokens(tokens.Personal))))
-	mux.HandleFunc("POST /api/user/tokens", s.user(s.personalOnly(s.createToken(tokens.Personal))))
-	mux.HandleFunc("DELETE /api/user/tokens/{id}", s.user(s.personalOnly(s.revokeToken(tokens.Personal))))
+	mux.HandleFunc("POST /api/user/tokens", s.audited("token.create", s.user(s.personalOnly(s.createToken(tokens.Personal)))))
+	mux.HandleFunc("DELETE /api/user/tokens/{id}", s.audited("token.revoke", s.user(s.personalOnly(s.revokeToken(tokens.Personal)))))
 	mux.HandleFunc("GET /api/orgs/{org}/teams/{team}/tokens", s.user(s.orgAdmin(s.listTokens(tokens.Team))))
-	mux.HandleFunc("POST /api/orgs/{org}/teams/{team}/tokens", s.user(s.orgAdmin(s.createToken(tokens.Team))))
-	mux.HandleFunc("DELETE /api/orgs/{org}/teams/{team}/tokens/{id}", s.user(s.orgAdmin(s.revokeToken(tokens.Team))))
+	mux.HandleFunc("POST /api/orgs/{org}/teams/{team}/tokens", s.audited("token.create", s.user(s.orgAdmin(s.createToken(tokens.Team)))))
+	mux.HandleFunc("DELETE /api/orgs/{org}/teams/{team}/tokens/{id}", s.audited("token.revoke", s.user(s.orgAdmin(s.revokeToken(tokens.Team)))))
 	mux.HandleFunc("GET /api/orgs/{org}/tokens", s.user(s.orgAdmin(s.listTokens(tokens.Org))))
-	mux.HandleFunc("POST /api/orgs/{org}/tokens", s.user(s.orgAdmin(s.createToken(tokens.Org))))
-	mux.HandleFunc("DELETE /api/orgs/{org}/tokens/{id}", s.user(s.orgAdmin(s.revokeToken(tokens.Org))))
+	mux.HandleFunc("POST /api/orgs/{org}/tokens", s.audited("token.create", s.user(s.orgAdmin(s.createToken(tokens.Org)))))
+	mux.HandleFunc("DELETE /api/orgs/{org}/tokens/{id}", s.audited("token.revoke", s.user(s.orgAdmin(s.revokeToken(tokens.Org)))))
 }
 
 // personalOnly requires the request to use a personal token.
@@ -154,6 +154,11 @@ func (s *Server) createToken(kind tokens.Kind) http.HandlerFunc {
 			s.internalError(w, err)
 			return
 		}
+		auditTarget(r, string(kind)+":"+owner)
+		auditDetail(r, "kind", string(kind))
+		auditDetail(r, "token", t.ID)
+		auditDetail(r, "name", t.Name)
+		auditDetail(r, "level", t.Level.String())
 		writeJSON(w, http.StatusOK, CreateTokenResponse{ID: t.ID, TokenValue: value, Expires: t.Expires})
 	}
 }
@@ -164,6 +169,9 @@ func (s *Server) revokeToken(kind tokens.Kind) http.HandlerFunc {
 		if !ok {
 			return
 		}
+		auditTarget(r, string(kind)+":"+owner)
+		auditDetail(r, "kind", string(kind))
+		auditDetail(r, "token", r.PathValue("id"))
 		if err := s.store.RevokeToken(r.Context(), r.PathValue("id"), kind, owner); err != nil {
 			s.notFoundOr(w, err)
 			return

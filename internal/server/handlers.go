@@ -144,6 +144,7 @@ func (s *Server) createStack(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}
+	auditTarget(r, r.PathValue("org")+"/"+r.PathValue("project")+"/"+req.StackName)
 	if !tokens.IsName(req.StackName) {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid stack name %q", req.StackName))
 		return
@@ -243,6 +244,8 @@ func (s *Server) renameStack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name, project := req.NewName, req.NewProject
+	auditDetail(r, "newName", name)
+	auditDetail(r, "newProject", project)
 	if name == "" {
 		name = st.Name
 	}
@@ -274,6 +277,7 @@ func (s *Server) updateTags(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	auditDetail(r, "tags", tags)
 	if err := s.store.SetTags(r.Context(), stackFrom(r).ID, tags); err != nil {
 		s.internalError(w, err)
 		return
@@ -516,6 +520,7 @@ func (s *Server) decrypt(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	auditDetail(r, "values", 1)
 	c, err := s.cipherFor(r.Context(), stackFrom(r))
 	if err != nil {
 		s.keyServiceError(w, err)
@@ -558,6 +563,7 @@ func (s *Server) batchDecrypt(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	auditDetail(r, "values", len(req.Ciphertexts))
 	c, err := s.cipherFor(r.Context(), stackFrom(r))
 	if err != nil {
 		s.keyServiceError(w, err)
@@ -631,6 +637,8 @@ func (s *Server) startUpdate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	auditDetail(r, "operation", u.ID)
+	auditDetail(r, "kind", u.Kind)
 	// The route only checked for preview access; operations that change the stack need more.
 	if u.Kind != "preview" && !access.Allows(levelFrom(r), access.ChangeStack) {
 		forbidden(w, access.ChangeStack)
@@ -651,6 +659,12 @@ func (s *Server) startUpdate(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, err)
 		return
 	}
+	if rec := auditFrom(r.Context()); rec != nil {
+		if err := s.store.SetOperationStarter(r.Context(), u.ID, rec.entry.ActorKind, rec.entry.Actor); err != nil {
+			s.log.Warn("could not record who started an operation", "err", err)
+		}
+	}
+	auditDetail(r, "version", version)
 	// JournalVersion is left at 0: we don't support journaling, so the CLI sends full checkpoints.
 	writeJSON(w, http.StatusOK, apitype.StartUpdateResponse{Version: version, Token: tok, TokenExpiration: exp})
 }
@@ -672,6 +686,8 @@ func (s *Server) cancelUpdate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	auditDetail(r, "operation", u.ID)
+	auditDetail(r, "kind", u.Kind)
 	if u.Status != "running" && u.Status != "not started" {
 		writeError(w, http.StatusConflict, fmt.Sprintf("Conflict: update is already %s", u.Status))
 		return
@@ -785,6 +801,7 @@ func (s *Server) completeUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status := string(req.Status)
+	auditDetail(r, "status", status)
 	switch status {
 	case "succeeded", "failed", "cancelled":
 	default:

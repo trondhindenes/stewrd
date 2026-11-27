@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/url"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"stewrd/internal/access"
+	"stewrd/internal/store"
 	"stewrd/internal/tokens"
 )
 
@@ -222,5 +224,68 @@ func TestOnlyAdminsManageOrgAndTeamTokens(t *testing.T) {
 	}
 	if d, _ := f.st.TokenMaxLifetime(context.Background()); d.Hours() != 90*24 {
 		t.Fatalf("max lifetime %v, want 90 days", d)
+	}
+}
+
+func auditEntries(t *testing.T, f *fixture, action string) []store.AuditEntry {
+	t.Helper()
+	e, err := f.st.ListAudit(context.Background(), store.AuditFilter{Action: action})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func TestConsoleChangesAreAudited(t *testing.T) {
+	f := setupFixture(t, Options{})
+	f.addUser(t, "bob", access.RoleMember)
+	admin := signIn(t, f, f.addUser(t, "root", access.RoleAdmin))
+	post(t, admin, f.srv.URL+"/settings/members/bob", url.Values{"role": {"admin"}})
+	post(t, admin, f.srv.URL+"/settings/teams", url.Values{"name": {"platform"}})
+	post(t, admin, f.srv.URL+"/acme/web/dev/access", url.Values{"kind": {"team"}, "name": {"platform"}, "level": {"write"}})
+	post(t, admin, f.srv.URL+"/settings/tokens", url.Values{"kind": {"personal"}, "name": {"laptop"}})
+	post(t, client(t), f.srv.URL+"/login", url.Values{"token": {"wrong"}})
+
+	checks := []struct{ action, target string }{
+		{"member.role", "bob"}, {"team.create", "platform"}, {"stack.access", "acme/web/dev"}, {"token.create", "personal:root"},
+	}
+	for _, c := range checks {
+		es := auditEntries(t, f, c.action)
+		if len(es) == 0 || es[0].Actor != "root" || es[0].Via != "console" || es[0].Target != c.target || es[0].Result != "ok" {
+			t.Errorf("%s: %+v", c.action, es)
+		}
+	}
+	signins := auditEntries(t, f, "console.sign-in")
+	var ok, failed bool
+	for _, s := range signins {
+		ok = ok || (s.Actor == "root" && s.Result == "ok")
+		failed = failed || s.Result == "failed"
+	}
+	if !ok || !failed {
+		t.Errorf("sign-ins not audited: %+v", signins)
+	}
+}
+
+func TestAdminsCanBrowseAndExportTheAuditLog(t *testing.T) {
+	f := setupFixture(t, Options{})
+	alice := signIn(t, f, "tok-alice")
+	if code, _ := get(t, alice, f.srv.URL+"/settings/audit"); code != http.StatusForbidden {
+		t.Fatalf("member opens audit log: %d", code)
+	}
+	admin := signIn(t, f, f.addUser(t, "root", access.RoleAdmin))
+	post(t, admin, f.srv.URL+"/settings/teams", url.Values{"name": {"platform"}})
+
+	code, page := get(t, admin, f.srv.URL+"/settings/audit?action=team.")
+	if code != 200 || !strings.Contains(page, "team.create") || strings.Contains(page, "console.sign-in") {
+		t.Fatalf("filtered audit page (%d) should list team.create only", code)
+	}
+	code, export := get(t, admin, f.srv.URL+"/settings/audit/export?action=team.create")
+	if code != 200 {
+		t.Fatalf("export: %d", code)
+	}
+	lines := strings.Split(strings.TrimSpace(export), "\n")
+	var e store.AuditEntry
+	if err := json.Unmarshal([]byte(lines[0]), &e); err != nil || e.Action != "team.create" || e.Target != "platform" {
+		t.Fatalf("export line %q: %v", lines[0], err)
 	}
 }
