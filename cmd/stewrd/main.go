@@ -176,6 +176,11 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Refused even without the console: the org is part of every stack name, so it can't be
+	// changed later, when the console is turned on.
+	if err := console.CheckOrgName(*org); err != nil {
+		return err
+	}
 	proxies, err := parsePrefixes(*trustedProxies)
 	if err != nil {
 		return err

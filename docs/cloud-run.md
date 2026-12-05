@@ -94,7 +94,9 @@ needs HTTP/2 end to end, which stewrd doesn't serve yet (TH-790).
 
 One address serves both: `/api/…` goes to the API and everything else to the console. For
 `pulumi login` through the browser, users set `PULUMI_CONSOLE_DOMAIN` to the same host (see the
-README's single sign-on section).
+README's single sign-on section). stewrd refuses to start with an org name that is also one of its
+own paths, such as `api` or `settings` (the full list is under `STEWRD_ORG` in
+[configuration.md](configuration.md)).
 
 ## Logs, metrics and tracing
 

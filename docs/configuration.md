@@ -26,7 +26,7 @@ directory. It sets `STEWRD_ADDR=:8080`, `STEWRD_METRICS_ADDR=:9090`, `STEWRD_DAT
 | `STEWRD_DATABASE_URL` / `-database` | — (required) | Postgres connection URL |
 | `STEWRD_CHECKPOINT_STORE` / `-checkpoints` | — (required) | where checkpoint contents go: `gs://bucket/prefix/`, or `file:///path` (an absolute path; only one server can use it) |
 | `STEWRD_DATA_DIR` / `-data` | `./data` | the generated `master.key` and the `bootstrap-token` file |
-| `STEWRD_ORG` / `-org` | `default` | the installation's org: the first part of every stack name (ADR 0001) |
+| `STEWRD_ORG` / `-org` | `default` | the installation's org: the first part of every stack name (ADR 0001). These names, in any case, are refused because stewrd serves those paths itself: `api`, `auth`, `cli-login`, `healthz`, `login`, `logout`, `readyz`, `settings`, `static`, `welcome` |
 | `STEWRD_USER` / `-user` | `admin` | the first admin; gets the bootstrap token |
 | `STEWRD_BOOTSTRAP_TOKEN` | — | seed a known token for the first admin instead of generating one (handy for CI). A generated one is written to `<data>/bootstrap-token`, never to the log |
 | `STEWRD_NO_CONSOLE` / `-no-console` | — | any value: serve only the API, no web console |

@@ -111,8 +111,46 @@ func (c *Console) Shutdown() {
 	c.shutdownOnce.Do(func() { close(c.shutdown) })
 }
 
+// ReservedOrgNames are the top-level paths stewrd serves itself. An org with one of these names
+// would have its console page (/{org}) shadowed, so the server refuses to start with one. The
+// console's own entries are checked against its routes by a test; "api", "healthz" and "readyz"
+// are routed by internal/server before the console sees a request.
+var ReservedOrgNames = []string{"api", "auth", "cli-login", "healthz", "login", "logout", "readyz",
+	"settings", "static", "welcome"}
+
+// CheckOrgName returns an error if org can't be used as the installation's org name.
+func CheckOrgName(org string) error {
+	for _, r := range ReservedOrgNames {
+		if strings.EqualFold(org, r) {
+			return fmt.Errorf("org name %q clashes with the console's /%s path; choose another STEWRD_ORG "+
+				"(reserved: %s)", org, r, strings.Join(ReservedOrgNames, ", "))
+		}
+	}
+	return nil
+}
+
+// routeMux is a ServeMux that remembers its patterns, so tests can see every route.
+type routeMux struct {
+	*http.ServeMux
+	patterns []string
+}
+
+func (m *routeMux) Handle(pattern string, h http.Handler) {
+	m.patterns = append(m.patterns, pattern)
+	m.ServeMux.Handle(pattern, h)
+}
+
+func (m *routeMux) HandleFunc(pattern string, h func(http.ResponseWriter, *http.Request)) {
+	m.patterns = append(m.patterns, pattern)
+	m.ServeMux.HandleFunc(pattern, h)
+}
+
 func (c *Console) Handler() http.Handler {
-	mux := http.NewServeMux()
+	return securityHeaders(sameOrigin(c.routes()))
+}
+
+func (c *Console) routes() *routeMux {
+	mux := &routeMux{ServeMux: http.NewServeMux()}
 	static, _ := fs.Sub(staticFS, "static")
 	mux.Handle("GET /static/{file}", http.StripPrefix("/static/", http.FileServerFS(static)))
 	mux.HandleFunc("GET /login", c.loginPage)
@@ -158,7 +196,7 @@ func (c *Console) Handler() http.Handler {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		c.notFound(w, r, "Page not found")
 	})
-	return securityHeaders(sameOrigin(mux))
+	return mux
 }
 
 // sameOrigin rejects state-changing requests that come from another site (CSRF). Session cookies
