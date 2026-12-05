@@ -32,6 +32,7 @@ directory. It sets `STEWRD_ADDR=:8080`, `STEWRD_METRICS_ADDR=:9090`, `STEWRD_DAT
 | `STEWRD_NO_CONSOLE` / `-no-console` | — | any value: serve only the API, no web console |
 | `STEWRD_KEEP_VERSIONS` / `-keep-versions` | `0` (all) | keep checkpoints for this many newest versions per stack |
 | `STEWRD_DRAIN_DELAY` / `-drain-delay` | `5s` | on SIGTERM, how long `/readyz` fails before the server stops accepting connections |
+| `STEWRD_SHUTDOWN_TIMEOUT` / `-shutdown-timeout` | `30s` | on SIGTERM, after the drain delay, how long in-flight requests may take to finish before the server exits anyway. Keep drain delay plus this under your platform's kill deadline (Kubernetes: `terminationGracePeriodSeconds`; Cloud Run: 10s) |
 
 ## Data retention
 
@@ -122,7 +123,9 @@ behind NAT), raise the per-IP limit.
 | `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | — (tracing off) | send OpenTelemetry traces over OTLP/HTTP. The other standard `OTEL_*` variables (headers, `OTEL_TRACES_SAMPLER`, …) apply too |
 | `OTEL_SERVICE_NAME` | `stewrd` | the service name on traces |
 
-**Logs:** every request is logged once, with `request_id`, `method`, `path`, `route` (the
+**Logs:** in JSON, every line has `level` (`DEBUG`, `INFO`, `WARN`, `ERROR`) and also `severity`
+(`DEBUG`, `INFO`, `WARNING`, `ERROR`), the field Google Cloud Logging reads, so lines get the right
+severity there. Every request is logged once, with `request_id`, `method`, `path`, `route` (the
 matched pattern), `query`, `status`, `bytes` (request body size as sent), `ip` and `dur_ms`. The
 request ID comes from an incoming `X-Request-Id` header (letters, digits, `._:-`, up to 128
 characters) or is generated, and is returned in the response's `X-Request-Id`. Errors logged while

@@ -132,6 +132,8 @@ func serve(args []string) error {
 	noConsole := fs.Bool("no-console", os.Getenv("STEWRD_NO_CONSOLE") != "", "disable the web console")
 	drainDelay := fs.Duration("drain-delay", envDuration("STEWRD_DRAIN_DELAY", 5*time.Second),
 		"on shutdown, how long /readyz fails before the server stops accepting connections")
+	shutdownTimeout := fs.Duration("shutdown-timeout", envDuration("STEWRD_SHUTDOWN_TIMEOUT", 30*time.Second),
+		"on shutdown, after the drain delay, how long in-flight requests may take to finish")
 	previewRetention := fs.String("preview-event-retention", env("STEWRD_PREVIEW_EVENT_RETENTION", "30d"),
 		"how long previews' step-by-step events are kept (e.g. 30d, 72h; 0 = forever)")
 	operationRetention := fs.String("operation-event-retention", env("STEWRD_OPERATION_EVENT_RETENTION", "0"),
@@ -328,7 +330,7 @@ func serve(args []string) error {
 		log.Info("draining", "delay", *drainDelay)
 		time.Sleep(*drainDelay)
 		log.Info("shutting down")
-		sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		sctx, cancel := context.WithTimeout(ctx, *shutdownTimeout)
 		defer cancel()
 		return hs.Shutdown(sctx)
 	}

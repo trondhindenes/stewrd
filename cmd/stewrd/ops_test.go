@@ -1,17 +1,21 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"io"
 	"log/slog"
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -67,5 +71,46 @@ func TestTrustedProxyList(t *testing.T) {
 	}
 	if _, err := parsePrefixes("not-an-ip"); err == nil {
 		t.Fatal("a bad entry was accepted")
+	}
+}
+
+func TestJSONLogLinesCarryACloudLoggingSeverity(t *testing.T) {
+	var buf bytes.Buffer
+	log, err := newLogger(&buf, "json", "debug")
+	if err != nil {
+		t.Fatal(err)
+	}
+	log.Debug("d")
+	log.Info("i", "k", "v")
+	log.With("request_id", "r1").Warn("w")
+	log.Error("e")
+	log.Log(context.Background(), slog.LevelError+4, "beyond error")
+	want := []struct{ level, severity string }{
+		{"DEBUG", "DEBUG"}, {"INFO", "INFO"}, {"WARN", "WARNING"}, {"ERROR", "ERROR"}, {"ERROR+4", "ERROR"},
+	}
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != len(want) {
+		t.Fatalf("got %d lines: %s", len(lines), buf.String())
+	}
+	for i, line := range lines {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatal(err)
+		}
+		if m["level"] != want[i].level || m["severity"] != want[i].severity {
+			t.Errorf("line %d: level %v severity %v, want %s %s", i, m["level"], m["severity"], want[i].level, want[i].severity)
+		}
+	}
+}
+
+func TestTextLogsHaveNoSeverityField(t *testing.T) {
+	var buf bytes.Buffer
+	log, err := newLogger(&buf, "text", "info")
+	if err != nil {
+		t.Fatal(err)
+	}
+	log.Info("hello")
+	if strings.Contains(buf.String(), "severity") {
+		t.Fatalf("text log has a severity field: %s", buf.String())
 	}
 }

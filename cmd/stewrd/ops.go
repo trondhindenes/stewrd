@@ -30,11 +30,43 @@ func newLogger(w io.Writer, format, level string) (*slog.Logger, error) {
 	opts := &slog.HandlerOptions{Level: lvl}
 	switch format {
 	case "json":
-		return slog.New(slog.NewJSONHandler(w, opts)), nil
+		return slog.New(severityHandler{slog.NewJSONHandler(w, opts)}), nil
 	case "text":
 		return slog.New(slog.NewTextHandler(w, opts)), nil
 	default:
 		return nil, fmt.Errorf("log format %q: want json or text", format)
+	}
+}
+
+// severityHandler adds a "severity" field next to slog's "level", named as Google Cloud Logging
+// expects (DEBUG, INFO, WARNING, ERROR), so log lines get the right severity there. Other log
+// collectors ignore it. An attribute added after WithGroup would land inside the group; stewrd
+// doesn't open groups on the server's logger.
+type severityHandler struct{ slog.Handler }
+
+func (h severityHandler) Handle(ctx context.Context, r slog.Record) error {
+	r.AddAttrs(slog.String("severity", severity(r.Level)))
+	return h.Handler.Handle(ctx, r)
+}
+
+func (h severityHandler) WithAttrs(as []slog.Attr) slog.Handler {
+	return severityHandler{h.Handler.WithAttrs(as)}
+}
+
+func (h severityHandler) WithGroup(name string) slog.Handler {
+	return severityHandler{h.Handler.WithGroup(name)}
+}
+
+func severity(l slog.Level) string {
+	switch {
+	case l < slog.LevelInfo:
+		return "DEBUG"
+	case l < slog.LevelWarn:
+		return "INFO"
+	case l < slog.LevelError:
+		return "WARNING"
+	default:
+		return "ERROR"
 	}
 }
 

@@ -84,14 +84,19 @@ are listed in [docs/configuration.md](docs/configuration.md). The ones you alway
 - **Container image:** `make image` builds `stewrd:dev`, a static binary on distroless, running as
   a non-root user (UID 65532). It listens on 8080 (API, console, `/healthz`, `/readyz`), and serves
   Prometheus metrics on 9090. It isn't published to a registry yet. How you deploy it (Kubernetes,
-  Cloud Run, Compose) is up to you (ADR 0004).
+  Cloud Run, Compose) is up to you (ADR 0004). For Cloud Run, see
+  [docs/cloud-run.md](docs/cloud-run.md).
+- **Shutdown:** on SIGTERM, stewrd fails `/readyz` for `STEWRD_DRAIN_DELAY`, then gives in-flight
+  requests up to `STEWRD_SHUTDOWN_TIMEOUT` to finish. Keep the two together under your platform's
+  kill deadline.
 - **TLS:** either terminate TLS at a load balancer or reverse proxy, and list it in
   `STEWRD_TRUSTED_PROXIES` so client IPs and the scheme come through, or let stewrd serve HTTPS
   itself with `STEWRD_TLS_CERT` and `STEWRD_TLS_KEY`. Renewed certificate files are picked up
   without a restart. The proxy setup, and which headers stewrd trusts, are in
   [docs/configuration.md](docs/configuration.md#tls-and-reverse-proxies).
 - **Logs:** JSON lines on stderr, one per request, with a request ID (taken from `X-Request-Id`,
-  or generated) that's also returned to the client and attached to errors. Tokens and sensitive
+  or generated) that's also returned to the client and attached to errors. Each line carries a
+  `severity` field for Google Cloud Logging. Tokens and sensitive
   query parameters are never logged.
 - **Metrics and tracing:** Prometheus metrics for requests per route, running operations, lease
   expiries, checkpoint sizes, key service and checkpoint store calls, live-view connections and
