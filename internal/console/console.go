@@ -387,6 +387,12 @@ type stackRow struct {
 	Tags               map[string]string
 }
 
+// projectGroup is a project and its stacks, as the stacks list shows them.
+type projectGroup struct {
+	Org, Project string
+	Stacks       []stackRow
+}
+
 func (c *Console) stacks(w http.ResponseWriter, r *http.Request, v viewer) {
 	org := r.PathValue("org")
 	if org != "" && org != c.org {
@@ -410,7 +416,6 @@ func (c *Console) stacks(w http.ResponseWriter, r *http.Request, v viewer) {
 		return
 	}
 	var rows []stackRow
-	projects := map[string]bool{}
 	for _, it := range items {
 		if !access.Allows(access.Effective(v.user.Subject(), def, grants[it.ID]), access.ViewStack) {
 			continue
@@ -419,13 +424,13 @@ func (c *Console) stacks(w http.ResponseWriter, r *http.Request, v viewer) {
 		if q != "" && !strings.Contains(strings.ToLower(full), strings.ToLower(q)) {
 			continue
 		}
-		projects[it.Org+"/"+it.Project] = true
 		rows = append(rows, stackRow{
 			Org: it.Org, Project: it.Project, Name: it.Name, Path: "/" + full,
 			LastUpdate: it.LastUpdate, ResourceCount: it.ResourceCount,
 			LastKind: it.LastKind, LastStatus: it.LastStatus, Locked: it.ActiveUpdate != "", Tags: it.Tags,
 		})
 	}
+	// Most recently updated first: stacks within a project, and projects by their latest stack.
 	sort.SliceStable(rows, func(i, j int) bool {
 		a, b := rows[i].LastUpdate, rows[j].LastUpdate
 		if (a == nil) != (b == nil) {
@@ -436,8 +441,20 @@ func (c *Console) stacks(w http.ResponseWriter, r *http.Request, v viewer) {
 		}
 		return rows[i].Path < rows[j].Path
 	})
+	var groups []*projectGroup
+	byProject := map[string]*projectGroup{}
+	for _, row := range rows {
+		key := row.Org + "/" + row.Project
+		g := byProject[key]
+		if g == nil {
+			g = &projectGroup{Org: row.Org, Project: row.Project}
+			byProject[key] = g
+			groups = append(groups, g)
+		}
+		g.Stacks = append(g.Stacks, row)
+	}
 	c.render(w, http.StatusOK, "stacks", map[string]any{
-		"Viewer": v, "Org": org, "Query": q, "Stacks": rows, "ProjectCount": len(projects),
+		"Viewer": v, "Org": org, "Query": q, "Projects": groups, "StackCount": len(rows),
 		"Title": "Stacks",
 	})
 }

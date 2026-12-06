@@ -279,8 +279,9 @@ since request logs go to stderr. stewrd never edits or deletes entries, except t
 The server also has a small read-only web console at its root URL (`http://localhost:8080/`).
 Sign in with an access token. It shows:
 
-- **Stacks**: every stack in your orgs, with the last update's status, its age and the resource
-  count. You can filter by name.
+- **Stacks**: every stack in your orgs, grouped under its project, with the last update's status,
+  its age and the resource count. Projects with the most recent update come first. You can filter
+  by name.
 - **Stack overview**: the last update, resource count and version, outputs (secrets masked), tags,
   and recent updates.
 - **Resources**: the parent/child resource tree, with each resource's health (ok, failed,

@@ -134,6 +134,9 @@ table { border-collapse: collapse; width: 100%; }
 .resources .id { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .grid tbody tr.selected td { background: var(--accent-soft); }
 .grid tbody tr.selected td:first-child { box-shadow: inset 3px 0 var(--accent); }
+.stacklist tr.project td { background: var(--surface-2); padding-top: 7px; padding-bottom: 7px; }
+.stacklist tbody tr.project:hover td { background: var(--surface-2); }
+.stacklist tr.stack td:first-child { padding-left: 32px; }
 .resources tr.provider .strong { color: var(--muted); font-weight: 500; }
 .kv th { text-align: left; font-weight: 500; color: var(--muted); padding: 7px 12px 7px 0; width: 32%; vertical-align: top; word-break: break-word; }
 .kv td { padding: 7px 0; border-top: 0; word-break: break-word; }

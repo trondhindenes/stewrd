@@ -11,6 +11,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -176,6 +177,11 @@ func TestConsole(t *testing.T) {
 		if strings.Contains(body, "c2VjcmV0LWNpcGhlcnRleHQ=") {
 			t.Errorf("%s: leaked ciphertext", path)
 		}
+	}
+
+	// The stacks list groups stacks under their project.
+	if _, body := get(t, c, srv.URL+"/acme"); !regexp.MustCompile(`(?s)<tr class="project">.*>web<.*<tr class="stack">.*href="/acme/web/dev"`).MatchString(body) {
+		t.Error("stack dev not listed under project web")
 	}
 
 	// Stacks in orgs the user doesn't belong to are invisible.

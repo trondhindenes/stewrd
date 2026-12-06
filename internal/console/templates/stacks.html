@@ -15,27 +15,31 @@
 <div class="pagehead">
   <div>
     <h1>{{if .Org}}{{.Org}}{{else}}Stacks{{end}}</h1>
-    <p class="muted">{{len .Stacks}} stack{{if ne (len .Stacks) 1}}s{{end}} in {{.ProjectCount}} project{{if ne .ProjectCount 1}}s{{end}}</p>
+    <p class="muted">{{.StackCount}} stack{{if ne .StackCount 1}}s{{end}} in {{len .Projects}} project{{if ne (len .Projects) 1}}s{{end}}</p>
   </div>
   <form class="search" method="get">
     <input type="search" name="q" value="{{.Query}}" placeholder="Filter stacks…" aria-label="Filter stacks">
   </form>
 </div>
-{{if .Stacks}}
-<table class="grid">
-  <thead><tr><th>Stack</th><th>Project</th><th>Last update</th><th>Status</th><th class="num">Resources</th></tr></thead>
+{{if .Projects}}
+<table class="grid stacklist">
+  <thead><tr><th>Project / stack</th><th>Last update</th><th>Status</th><th class="num">Resources</th></tr></thead>
+  {{range .Projects}}
   <tbody>
+  <tr class="project">
+    <td colspan="4"><span class="strong">{{.Project}}</span>{{if not $.Org}} <span class="muted">{{.Org}}</span>{{end}}</td>
+  </tr>
   {{range .Stacks}}
-  <tr>
-    <td><a class="strong" href="{{.Path}}">{{.Name}}</a>{{if not $.Org}} <span class="muted">{{.Org}}</span>{{end}}
+  <tr class="stack">
+    <td><a class="strong" href="{{.Path}}">{{.Name}}</a>
       {{if .Locked}}<span class="badge running"><span class="dot"></span>updating</span>{{end}}</td>
-    <td>{{.Project}}</td>
     <td title="{{abstime .LastUpdate}}">{{ago .LastUpdate}}</td>
     <td>{{if .LastStatus}}{{kindverb .LastKind}} {{template "status" .LastStatus}}{{else}}<span class="muted">no updates</span>{{end}}</td>
     <td class="num">{{if .ResourceCount}}{{deref .ResourceCount}}{{else}}0{{end}}</td>
   </tr>
   {{end}}
   </tbody>
+  {{end}}
 </table>
 {{else}}
 <section class="empty">
