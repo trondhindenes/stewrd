@@ -384,3 +384,7 @@ opens an issue when it fails. It takes effect once the repository has a GitHub r
 - The API is private and unversioned on Pulumi's side, and new CLI versions may call new routes.
   Use a CLI release from the supported window (see "Supported pulumi CLI versions").
 - Licensing: Pulumi sells a self-hosted Pulumi Cloud. Check its terms before commercial use.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
